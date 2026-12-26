@@ -499,7 +499,7 @@ inline void SetShader(const Memory& m, const D3dLayout& l, uint32_t r3, uint32_t
   if (vertex) {
     const uint32_t flags = lbz(m, r30 + l.shader_flags);
     stw(m, r30 + slot, r29);
-    *m.Host(r30 + l.shader_flags) = uint8_t(rlwinm(flags, 0, 0, 30));
+    *m.Host(r30 + l.shader_flags) = uint8_t(flags & ~l.shader_flag_mask);  // rlwinm r11,r11,0,0,30
     if (r29 == 0) return;
     r11 = r29 + 872;
     if (r11 == 0) return;  // addic. r11,r29,872
@@ -581,7 +581,8 @@ inline void ViewportEnable(const Memory& m, const D3dLayout& l, uint32_t r3, uin
   dirty |= 128;                                                             // ori r11,r11,128
   std_(m, r3 + l.state_dirty, dirty);
 }
-// SetRenderState_DepthBias (Crackdown sub_826B0488), as its code reads (f registers as doubles, lfs/stfs).
+// SetRenderState_DepthBias (Crackdown sub_826B0488), as its code reads (f registers as doubles; stfs of an lfs's value:
+// the word itself).
 inline void DepthBias(const Memory& m, const D3dLayout& l, uint32_t r3, uint64_t r4, uint32_t r1) {
   auto lfs = [&](uint32_t ea) { return double(std::bit_cast<float>(lwz(m, ea))); };
   stw(m, r1 + 28, uint32_t(r4));                                            // stw r4,28(r1)
@@ -589,8 +590,8 @@ inline void DepthBias(const Memory& m, const D3dLayout& l, uint32_t r3, uint64_t
   const double f0 = lfs(l.zero_float);                                      // lfs f0,8924(r11)
   const bool eq6 = f12 == f0;                                               // fcmpu cr6,f12,f0
   const double f13 = lfs(r1 + 28);                                          // lfs f13,28(r1)
-  stw(m, r3 + l.poly_offset + 4, std::bit_cast<uint32_t>(float(f13)));      // stfs f13,10708(r3)
-  stw(m, r3 + l.poly_offset + 12, std::bit_cast<uint32_t>(float(f13)));     // stfs f13,10716(r3)
+  stw(m, r3 + l.poly_offset + 4, lwz(m, r1 + 28));                          // stfs f13,10708(r3)
+  stw(m, r3 + l.poly_offset + 12, lwz(m, r1 + 28));                         // stfs f13,10716(r3)
   uint32_t r10 = (!eq6 || !(f13 == f0)) ? 1u : 0u;                          // bne / fcmpu f13,f0 / li
   uint32_t r11 = lwz(m, r3 + l.mode_control);                               // lwz r11,10440(r3)
   const double f12b = lfs(r3 + l.poly_offset + 8);                          // lfs f12,10712(r3)
@@ -806,8 +807,8 @@ inline void SamplerLodFlag(const Memory& m, const D3dLayout& l, uint32_t r3, uin
 // The predicated-query flag as sub_826B1EE0 (from loc_826B2054) and sub_826B2218 (from loc_826B237C) set it: r10 1
 // or 0 into bit 1 of +10812.
 inline uint32_t TiledCheck(const Memory& m, const D3dLayout& l, uint32_t r31, uint32_t r10) {
-  if (r10 & 0x10) return 1;                                                 // rlwinm. r11,r10,0,27,27; li r11,1
-  if (!(r10 & 0x20)) return 0;                                              // rlwinm. r11,r10,0,26,26
+  if (r10 & l.tiled_mask) return 1;                                             // rlwinm. r11,r10,0,27,27; li r11,1
+  if (!(r10 & l.tiled_match_mask)) return 0;                                          // rlwinm. r11,r10,0,26,26
   for (uint32_t k = 0; k < 5; ++k) {                                        // 12160/12448 ... 12176/12464
     const uint32_t r11 = lwz(m, r31 + l.surfaces + 4 * k), r9 = lwz(m, r31 + l.tiled_surfaces + 4 * k);
     if (r9 != r11 && r11 != 0) return 0;                                    // cmplw; beq; cmplwi; bne
@@ -818,13 +819,15 @@ inline void QueryFlag(const Memory& m, const D3dLayout& l, uint32_t r31) {
   uint32_t r10 = 0;
   if (lwz(m, r31 + l.bin_mask_set) == 0) {                                           // lwz r11,12436(r31); bne
     const uint32_t flags = lbz(m, r31 + l.tiling_flags);                             // lbz r10,10812(r31)
-    if (TiledCheck(m, l, r31, flags) && !(flags & 8)) {                        // clrlwi.; rlwinm. r11,r10,0,28,28
-      if (lbz(m, r31 + l.tiling_options) & 0x40) r10 = 1;                              // rlwinm. r11,r11,0,25,25; bne
-      else if (lbz(m, r31 + l.tiling_pending[0]) == 0 && lbz(m, r31 + l.tiling_pending[1]) == 0) r10 = 1;
+    if (TiledCheck(m, l, r31, flags) && !(flags & l.no_query_mask)) {                        // clrlwi.; rlwinm. r11,r10,0,28,28
+      if (lbz(m, r31 + l.tiling_options) & l.query_options_mask) r10 = 1;                              // rlwinm. r11,r11,0,25,25; bne
+      else if ((l.query_pending < 2 || lbz(m, r31 + l.tiling_pending[0]) == 0) &&
+               (l.query_pending < 1 || lbz(m, r31 + l.tiling_pending[1]) == 0))
+        r10 = 1;
     }
   }
   uint32_t r9 = lbz(m, r31 + l.tiling_flags);                                        // lbz r9,10812(r31)
-  r9 = rlwimi(r9, r10, 1, 30, 30);                                          // rlwimi r9,r10,1,30,30
+  r9 = (r9 & ~l.query_mask) | (r10 ? l.query_mask : 0);                                          // rlwimi r9,r10,1,30,30
   *m.Host(r31 + l.tiling_flags) = uint8_t(r9);                                       // stb r9,10812(r31)
 }
 // SetRenderTarget (Crackdown sub_826B1EE0), as its code reads; `call(r4)` its bl 0x826af2d8 (r3 the device).
@@ -909,9 +912,9 @@ inline void SetDepthStencilSurface(const Memory& m, const D3dLayout& l, uint32_t
     stw(m, r31 + l.color_info + 4, lwz(m, r30 + 28));                                  // lwz r11,28(r30); stw r11,10248(r31)
     stw(m, r31 + l.depth_word, lwz(m, r30 + 32));                                  // lwz r11,32(r30); stw r11,10432(r31)
     const uint32_t w = lwz(m, r30 + 32);                                    // lwz r11,32(r30)
-    const uint32_t r10 = rlwimi(lbz(m, r31 + l.depth_flags), w, 6, 25, 25);         // lbz r10,10814; rlwimi r10,r11,6,25,25
+    const uint32_t r10 = (lbz(m, r31 + l.depth_flags) & ~l.depth_word_mask) | (w & 1) * l.depth_word_mask;         // lbz r10,10814; rlwimi r10,r11,6,25,25
     *m.Host(r31 + l.depth_flags) = uint8_t(r10);                                    // stb r10,10814(r31)
-    if (b & 0x40) {                                                         // rlwinm. r10,r10,0,25,25; beq
+    if (b & l.tiling_options_mask) {                                                         // rlwinm. r10,r10,0,25,25; beq
       if (TiledCheck(m, l, r31, lbz(m, r31 + l.tiling_flags))) {                        // lbz r11,10812(r31) ...
         stw(m, r31 + l.surface_info, rlwimi(lwz(m, r31 + l.surface_info), lwz(m, r31 + l.tiling_hiz_pitch), 18, 0, 13));
       }
@@ -924,7 +927,7 @@ inline void SetDepthStencilSurface(const Memory& m, const D3dLayout& l, uint32_t
   } else {                                                                  // loc_826B235C
     const uint32_t r10 = lbz(m, r31 + l.depth_flags);
     stw(m, r31 + l.depth_word, lwz(m, r31 + l.depth_word) & mask(0, 27));                 // rlwinm r11,r11,0,0,27
-    *m.Host(r31 + l.depth_flags) = uint8_t(r10 & 191);                              // andi. r10,r10,191; stb
+    *m.Host(r31 + l.depth_flags) = uint8_t(r10 & ~l.depth_word_mask);                              // andi. r10,r10,191; stb
     r11 = ld(m, r31 + l.state_dirty) | 256;                                            // ld r11,16(r31); ori r11,r11,256
   }
   std_(m, r31 + l.state_dirty, r11);                                                   // loc_826B237C: std r11,16(r31)
@@ -958,8 +961,8 @@ inline uint32_t fctiwz_(double f) {
 // The tiling test both functions make (lbz r10,10812; rlwinm. 27,27; rlwinm. 26,26; five cmplw / cmplwi pairs).
 inline bool TiledTest(const Memory& m, const D3dLayout& l, uint32_t r31) {
   const uint32_t r10 = lbz(m, r31 + l.tiling_flags);
-  if (rlwinm(r10, 0, 27, 27)) return true;
-  if (!rlwinm(r10, 0, 26, 26)) return false;
+  if (r10 & l.tiled_mask) return true;
+  if (!(r10 & l.tiled_match_mask)) return false;
   for (uint32_t k = 0; k < 5; ++k) {
     const uint32_t bound = lwz(m, r31 + l.surfaces + 4 * k), recorded = lwz(m, r31 + l.tiled_surfaces + 4 * k);
     if (recorded != bound && bound != 0) return false;
@@ -1017,7 +1020,7 @@ inline void WindowScissorPackets(const Memory& m, const D3dLayout& l, uint32_t r
         r26 += 1, r27 += 8, r28 += 16, r29 += 2;
       } while (r26 < lwz(m, r31 + l.tile_count));
     }
-    if (rlwinm(lbz(m, r31 + l.tiling_options), 0, 25, 25) && rlwinm(lbz(m, r31 + l.tiling_flags), 0, 25, 25)) {
+    if ((lbz(m, r31 + l.tiling_options) & l.tiling_options_mask) && (lbz(m, r31 + l.tiling_flags) & l.tiling_whole_mask)) {
       stwu(r30), stwu(1), stwu(0xC0020000u | 11521u), stwu((4u << 16) | 129u);
       stwu(rlwinm(uint32_t(r23), 16, 2, 15) | (uint32_t(r24) & 0x3FFFu));
       stwu(rlwinm(uint32_t(r21), 16, 2, 15) | (uint32_t(r22) & 0x3FFFu));
@@ -1163,12 +1166,12 @@ inline uint32_t QueryDepthWord(uint32_t r10) {
   return r10 | r9;
 }
 template <class Call>
-inline uint32_t QueryGetData(const Memory& m, uint32_t r3, uint32_t r4, uint32_t r5, Call&& make_room) {
+inline uint32_t QueryGetData(const Memory& m, uint32_t r3, uint32_t r4, uint32_t r5, Call&& make_room, uint32_t at_once = 4) {
   const uint32_t r11 = r3, r31 = r4, r28 = r5;
   r3 = lwz(m, r11);
   uint32_t r10 = lwz(m, r11 + 4);
   if (r10 == 9) {
-    if (lbz(m, r3 + 10813) & 4) {
+    if (lbz(m, r3 + 10813) & at_once) {
       stw(m, r31, 1);
       return 0;
     }
@@ -1222,7 +1225,7 @@ inline uint32_t QueryGetData(const Memory& m, uint32_t r3, uint32_t r4, uint32_t
     }
   }
   if (r10 == 10) {
-    if (lbz(m, r3 + 10813) & 4) {
+    if (lbz(m, r3 + 10813) & at_once) {
       for (uint32_t k = 0; k < 24; ++k) *m.Host(r31 + k) = 0;  // bl memset
       return 0;
     }
@@ -1460,6 +1463,45 @@ inline uint64_t TextureLevelBytes(const Memory& m, uint64_t r3, uint64_t r4, uin
   r10 = std::rotl(r10, 29) & 0x1FFFFFFFu;                    // rlwinm r10,r10,29,3,31
   r10 *= h;                                                  // mullw r10,r10,r9
   if (r28 == 2) return ((r11 * r10) + 4095) & 0xFFFFF000u;   // mullw r11,r11,r10; addi 4095; rlwinm 0,0,19
+  r10 = (r10 + 4095) & 0xFFFFF000u;                          // addi r10,r10,4095; rlwinm r10,r10,0,0,19
+  return uint64_t(int64_t(int32_t(r10)) * int64_t(int32_t(r11)));  // mullw r3,r10,r11: the signed 64-bit product
+}
+// Test Drive Unlimited's sub_826710D0 (Need for Speed: Most Wanted's sub_82588068 the same instructions): the older
+// runtimes' level bytes, the height aligned to 32 blocks whatever the kind.
+inline uint64_t TextureLevelBytes32(const Memory& m, uint64_t r3, uint64_t r4, uint64_t r5, uint64_t r6, uint64_t r7,
+                                    uint64_t r8, uint64_t r9) {
+  const uint32_t r26 = uint32_t(r8), r31 = uint32_t(r3), r30 = uint32_t(r4), r29 = uint32_t(r5);
+  const uint32_t r27 = uint32_t(r6), r24 = uint32_t(r9);
+  uint32_t r25 = 32;                                         // li r25,32
+  const uint32_t r28 = r26 == 2 ? 4 : 1;                     // cmplwi cr6,r26,2; li r28,4; beq; li r28,1
+  uint8_t stack[8];                                          // the words at r1+80 (height) and r1+84 (width)
+  Memory s;
+  s.base = stack - 0x1000;
+  FormatBlock(s, r7, 0x1004, 0x1000);                        // addi r5,r1,80; addi r4,r1,84; mr r3,r7; bl
+  uint32_t r10 = lwz(s, 0x1000);                             // lwz r10,80(r1)
+  uint32_t r11 = lwz(s, 0x1004);                             // lwz r11,84(r1)
+  if (r24 == 0) {                                            // cmpwi cr6,r24,0; bne
+    uint32_t q = r11 * r10;                                  // mullw r9,r11,r10
+    q *= r27;                                                // mullw r9,r9,r27
+    q = std::rotl(q, 29) & 0x1FFFFFFFu;                      // rlwinm r9,r9,29,3,31
+    q = 256 / q;                                             // li r8,256; twllei r9,0; divwu r9,r8,r9 (q != 0 here)
+    if (q >= 32) r25 = q;                                    // cmplwi cr6,r9,32; blt; mr r25,r9
+  }
+  r11 *= r25;                                                // mullw r11,r11,r25
+  uint32_t v = lwz(m, r31) + r11 - 1;                        // lwz r9,0(r31); add r9,r9,r11; addi r9,r9,-1
+  r10 = std::rotl(r10, 5) & 0xFFFFFFE0u;                     // rlwinm r10,r10,5,0,26
+  stw(m, r31, v & ~(r11 - 1));                               // addi r11,r11,-1; andc r11,r9,r11; stw r11,0(r31)
+  v = lwz(m, r30) + r10 - 1;                                 // lwz r11,0(r30); add r11,r11,r10; addi r11,r11,-1
+  stw(m, r30, v & ~(r10 - 1));                               // addi r9,r10,-1; andc r11,r11,r9; stw r11,0(r30)
+  v = lwz(m, r29) + r28 - 1;                                 // lwz r11,0(r29); add r11,r11,r28; addi r11,r11,-1
+  r11 = v & ~(r28 - 1);                                      // addi r8,r28,-1; andc r11,r11,r8
+  stw(m, r29, r11);                                          // stw r11,0(r29)
+  r10 = lwz(m, r31);                                         // lwz r10,0(r31)
+  const uint32_t h = lwz(m, r30);                            // lwz r9,0(r30)
+  r10 *= r27;                                                // mullw r10,r10,r27
+  r10 = std::rotl(r10, 29) & 0x1FFFFFFFu;                    // rlwinm r10,r10,29,3,31
+  r10 *= h;                                                  // mullw r10,r10,r9
+  if (r26 == 2) return ((r11 * r10) + 4095) & 0xFFFFF000u;   // mullw r11,r11,r10; addi 4095; rlwinm r3,r11,0,0,19
   r10 = (r10 + 4095) & 0xFFFFF000u;                          // addi r10,r10,4095; rlwinm r10,r10,0,0,19
   return uint64_t(int64_t(int32_t(r10)) * int64_t(int32_t(r11)));  // mullw r3,r10,r11: the signed 64-bit product
 }

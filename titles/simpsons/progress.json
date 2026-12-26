@@ -7,15 +7,27 @@
  "port_src": ["F:/The simpsons/recomp-sys/simpsons/src"],
  "port_ref": "fork/main",
  "any360_build_switch": "SIMPSONS_ANY360 (configured with SIMPSONS_ANY360_DIR)",
+ "unproven": [
+  {"address": "0x82441470", "name": "", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed"},
+  {"address": "0x824418A0", "name": "D3DVertexBuffer_Lock", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed"},
+  {"address": "0x824419A0", "name": "D3DVertexBuffer_Unlock", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed"},
+  {"address": "0x82456E68", "name": "D3D_AddCallsToPrimaryBuffer", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed; the native is bound in no other title"},
+  {"address": "0x82457210", "name": "D3D_SegmentEnd", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed"},
+  {"address": "0x824572F8", "name": "D3D_KickOff", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed; the native is bound in no other title"},
+  {"address": "0x824574B8", "name": "D3D_BlockOnFence", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed; the native is bound in no other title"},
+  {"address": "0x82457B40", "name": "D3D_SegmentClose", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed"},
+  {"address": "0x82457CC8", "name": "D3D_RingMakeSpace", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed; the native is bound in no other title"},
+  {"address": "0x82458080", "name": "D3D_BlockUntilIdle", "reason": "bound behind simpsons_ring_natives (off by default), no in-game check yet: unproven, not failed; the native is bound in no other title"}
+ ],
  "sys": {
   "groups": ["stateless", "files", "objects", "threads", "memory", "xam", "input", "audio"],
-  "default": false,
-  "where": "all eight groups, opt-in on `main` (built with `SIMPSONS_ANY360_DIR`): `--any360_sys_groups=stateless,files,objects,threads,memory,xam,input,audio`; levels, saves, sound and gamepad checked in game"
+  "default": true,
+  "where": "all eight groups, by default in a build with `SIMPSONS_ANY360_DIR` (`--any360_sys_groups=none` for ReXGlue's kernel); levels, saves, sound and gamepad checked in game"
  },
  "gfx": {
   "bound": true,
-  "default": false,
-  "where": "opt-in on `main` (built with `SIMPSONS_ANY360_DIR`): `--any360_gpu=true`; 60 FPS in gameplay and 30 on menus and loading screens (the game's own pacing), as with the runtime's GPU",
+  "default": true,
+  "where": "by default in a build with `SIMPSONS_ANY360_DIR` (`--any360_gpu=false` for ReXGlue's GPU); 60 FPS in gameplay and 30 on menus and loading screens (the game's own pacing), as with the runtime's GPU",
   "todo": [
    "Anti-aliasing: host MSAA smooths the game's data buffers along with its colours (false outlines), so the title runs without it (`--any360_gpu_msaa=1`); it needs MSAA that tells data from colour, or supersampling.",
    "src/ring_wait.cpp keeps its own GPU wait step (sub_82452018) for ReXGlue's GPU: it sleeps on the Xenos ring's progress when the graphics aren't on any360::gfx; deleted with --any360_gpu=false, after which Any360's D3dGpuWaitStep binds."

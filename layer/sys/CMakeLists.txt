@@ -21,7 +21,7 @@ function(any360_copy_glyphs target)
 endfunction()
 
 add_library(any360_sys STATIC src/rtl.cpp src/info.cpp src/config.cpp src/error_tables.cpp src/video.cpp src/net.cpp src/xhttp.cpp
-            src/threading.cpp src/format.cpp src/objects.cpp src/scheduler.cpp src/processors.cpp src/precise_sleep.cpp src/timer_resolution.cpp src/user_data_copy.cpp src/exit_trace.cpp src/host_names.cpp src/memory.cpp src/pool.cpp src/files.cpp src/host_times.cpp src/xam.cpp src/win32.cpp src/input.cpp src/input_bindings.cpp src/input_glyphs.cpp src/input_players.cpp src/json.cpp src/png.cpp src/crypt.cpp src/crypt_blocks.cpp src/crypt_host.cpp src/ldi.cpp src/xmem_stream.cpp
+            src/threading.cpp src/format.cpp src/objects.cpp src/scheduler.cpp src/processors.cpp src/precise_sleep.cpp src/timer_resolution.cpp src/user_data_copy.cpp src/exit_trace.cpp src/host_names.cpp src/memory.cpp src/pool.cpp src/files.cpp src/host_times.cpp src/xam.cpp src/xam_messages.cpp src/win32.cpp src/input.cpp src/input_bindings.cpp src/input_glyphs.cpp src/input_players.cpp src/json.cpp src/png.cpp src/crypt.cpp src/crypt_blocks.cpp src/crypt_host.cpp src/ldi.cpp src/xmem_stream.cpp
             src/graphics.cpp src/audio.cpp src/variables.cpp src/host_sockets.cpp src/version.cpp src/stop_signals.cpp
             src/title_name.cpp src/window_titles.cpp src/fibers.cpp src/camera.cpp src/camera_mf.cpp src/camera_v4l2.cpp)
 target_include_directories(any360_sys PUBLIC include)
@@ -72,6 +72,12 @@ target_link_libraries(sys_event_release_tests PRIVATE any360_sys)
 target_compile_options(sys_event_release_tests PRIVATE -Wall -Wextra)
 add_test(NAME sys_event_release_tests COMMAND sys_event_release_tests)
 set_tests_properties(sys_event_release_tests PROPERTIES TIMEOUT 300)
+# Critical sections between real threads: the hand-over to a waiter, the states on the way (--bench: waits, ns a call).
+add_executable(sys_section_tests tests/sys_section_tests.cpp)
+target_link_libraries(sys_section_tests PRIVATE any360_sys)
+target_compile_options(sys_section_tests PRIVATE -Wall -Wextra)
+add_test(NAME sys_section_tests COMMAND sys_section_tests)
+set_tests_properties(sys_section_tests PROPERTIES TIMEOUT 300)
 # Guest fibers on host fibers (include/any360/sys/fibers.h): switching, 1000 fibers, deletion, a fiber ended by an
 # exception, a host thread's end, a resume from a thread that does not own the fiber.
 add_executable(sys_fiber_tests tests/sys_fiber_tests.cpp)
@@ -142,6 +148,7 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME tools_inventory_modules_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_inventory_modules.py)
   # Any360's version: VERSION + one number a commit (tools/any360_version.py).
   add_test(NAME tools_any360_version_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_any360_version.py)
+  add_test(NAME tools_push_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_push.py)
   set_tests_properties(tools_any360_version_tests PROPERTIES ENVIRONMENT "ANY360_CMAKE=${CMAKE_COMMAND}")
   # XAPI's fiber functions found in a title's generated code, their bindings written (tools/xapi_fibers.py).
   add_test(NAME tools_xapi_fibers_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_xapi_fibers.py)
@@ -149,12 +156,45 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME tools_d3d_textures_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_textures.py)
   # The C runtime functions found in a title's generated code, their bindings written (tools/xdk_crt.py).
   add_test(NAME tools_xdk_crt_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_xdk_crt.py)
+  # The rows of a title's own-code check: its binds, their parameters, the counted branches (tools/own_code_checks.py).
+  add_test(NAME tools_own_code_checks_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_own_code_checks.py)
   # The D3D runtime's GPU wait step found in a title's generated code, its binding written (tools/xdk_d3d_wait.py).
   add_test(NAME tools_xdk_d3d_wait_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_xdk_d3d_wait.py)
+  # The form of D3D_LinkShaders read in each title's generated code (tools/d3d_link_shaders.py).
+  add_test(NAME tools_d3d_link_shaders_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_link_shaders.py)
   # What a guest DLL module's natives call in the executable (module_host.inc), against the natives' headers.
   add_test(NAME tools_module_host_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_module_host.py)
+  # What native_recognise.py reads of a function: the state a D3D setter marks dirty too.
+  add_test(NAME tools_native_recognise_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_native_recognise.py)
+  # The titles' D3D layouts as their headers and the tests' files give them.
+  add_test(NAME tools_d3d_layout_header_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_layout_header.py)
+  # A title's build that makes its d3d_layout.h (any360_d3d_layout), built here with this build's programs.
+  add_test(NAME tools_d3d_layout_build_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_layout_build.py)
+  set_tests_properties(tools_d3d_layout_build_tests PROPERTIES ENVIRONMENT
+                       "ANY360_CMAKE=${CMAKE_COMMAND};ANY360_NINJA=${CMAKE_MAKE_PROGRAM};ANY360_CXX=${CMAKE_CXX_COMPILER};ANY360_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME tools_d3d_setter_check_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_setter_check.py)
+  # The functions the D3D limit bench checks with their callees stood in for (tools/d3d_reference_models.py).
+  add_test(NAME tools_d3d_reference_models_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_reference_models.py)
+  # DrawVerticesUP's form read from a title's code, and a port's binding checked against it (tools/d3d_draw_up.py).
+  add_test(NAME tools_d3d_draw_up_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_draw_up.py)
+  # A port's D3D bindings on a field its layout leaves unread (tools/d3d_unread_binds.py), and RingAlloc's reading.
+  add_test(NAME tools_d3d_unread_binds_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_unread_binds.py)
+  # The rows of a title written from its port's bindings (tools/d3d_title_rows.py).
+  add_test(NAME tools_d3d_title_rows_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_title_rows.py)
+  # The bits of the device's flag bytes, read from the shapes of the code that tests and sets them.
+  add_test(NAME tools_d3d_flag_bits_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_d3d_flag_bits.py)
+  # The system calls a title's report counts as on any360::sys: those its port binds (tools/title_progress.py).
+  add_test(NAME tools_title_progress_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_title_progress.py)
   # The titles' library functions: ported and proved per title, the database kept consistent (tools/library_progress.py).
   add_test(NAME tools_library_progress_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_library_progress.py)
+  # The proofs of the natives in the titles: their shape and what makes one (db/native_proofs.json).
+  add_test(NAME tools_native_proofs_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_native_proofs.py)
+  # The C runtime names of the titles: their form, and a function of the title at each address (titles/<title>/crt_names.json).
+  add_test(NAME tools_crt_names_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_crt_names.py)
+  # Data commits put on a main that moved: the source files merged entry by entry (tools/push_data.py).
+  add_test(NAME tools_push_data_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_push_data.py)
+  # The catalogue of the natives a game can use: every handler in it, bind lines that exist, files up to date.
+  add_test(NAME tools_native_catalogue_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_native_catalogue.py)
   # Every library function a title links, one entry a function shared by the titles (tools/library_inventory.py).
   add_test(NAME tools_library_inventory_tests COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_library_inventory.py)
 endif()

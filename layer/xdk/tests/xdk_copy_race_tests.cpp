@@ -31,6 +31,7 @@
 #include "any360/xdk/crt.h"
 #include "any360/xdk/xapi.h"
 #define ANY360_CPU_TRAP(ctx, base, type) std::abort()
+#define ANY360_PPC_MODEL_EXTERNAL(ctx, base, address) std::abort()
 #include "crt_reference_models.h"
 
 namespace {
@@ -96,7 +97,7 @@ const Function kFunctions[] = {
 #endif
 #if defined(ANY360_CRT_REF_MEMMOVE)
     {"memmove", 0, [](uint32_t d, uint32_t s, uint32_t n) { RunModel(ANY360_CRT_REF_MEMMOVE, d, s, n); },
-     [](uint32_t d, uint32_t s, uint32_t n) { return xdk::CrtMemmove(g_memory, d, s, n, kStack); }, true},
+     [](uint32_t d, uint32_t s, uint32_t n) { uint64_t r3; return xdk::CrtMemmove(g_memory, d, s, n, kStack, r3); }, true},
 #endif
 #if defined(ANY360_CRT_REF_MEMCPY_S)
     {"memcpy_s", 0, [](uint32_t d, uint32_t s, uint32_t n) { RunModel(ANY360_CRT_REF_MEMCPY_S, d, n, s, n); },

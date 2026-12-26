@@ -168,7 +168,8 @@ inline void SetCursor(uint8_t* d, uint32_t cursor, int line) {
 }
 }  // namespace detail
 
-// The device's dirty groups as the draws flush them (Crackdown's runtime; offsets in the device): each group's
+// The device's dirty groups as the draws flush them, at the reference's places (the callers decline a runtime that keeps
+// a group elsewhere: D3dReferenceBits): each group's
 // 64-bit dirty word zeroed after its uploads.
 inline void FlushDirtyState(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m, uint32_t device) {
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
@@ -218,7 +219,7 @@ inline bool DrawAccepted(const any360::xdk::Memory& m, uint32_t device, uint64_t
                          uint32_t& split_at) {
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   const Runtime& rt = g_runtime;
-  if (!rt.make_room || !any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
+  if (!rt.make_room || !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
   const uint8_t* d = m.Host(device);
   if (d[l.tiling_flags] & 0x02) return false;
   if (!DrawHelpers()) {
@@ -489,7 +490,7 @@ inline bool SetPredication(PPCContext& ctx, uint8_t* base, const any360::xdk::Me
   namespace record = any360::xdk::record;
   const Runtime& rt = g_runtime;
   const uint32_t device = ctx.r3.u32, tiles = ctx.r4.u32;
-  if (!rt.make_room || !any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
+  if (!rt.make_room || !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
   uint8_t* d = m.Host(device);
   if (tiles == 0) {
     const uint8_t flags = d[l.tiling_flags];
@@ -754,12 +755,14 @@ inline void WriteAlignedUpload(const any360::xdk::Memory& m, uint8_t* d, uint64_
 
 // sub_826C5D40 (the draws' misc group): r3 device, r4 the fetch constants' dirty bits; their 6 dwords a slot from the
 // device's copy (+1024) to the fetch constant registers (0x4800 on), then the three registers at 0x5000 (0, 0x25000,
-// 0, as the runtime writes them).
+// 0, as the runtime writes them). Declined when the layout leaves a field it reads unread.
 inline bool FlushFetchConstants(PPCContext& ctx, const any360::xdk::Memory& m, bool records) {
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   using namespace detail;
   const uint32_t device = ctx.r3.u32;
-  if (!any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
+  if (!any360::xdk::detail::LayoutHas<any360::xdk::D3dDirty{}>(l, l.command_cursor, l.command_limit, l.fetch_constants) ||
+      !any360::xdk::IsPlainMemory(device, l.device_bytes))
+    return false;
   uint8_t* d = m.Host(device);
   const AlignedUpload upload{6, 0x4800, l.fetch_constants, 5};
   const uint32_t cursor = At32(d + l.command_cursor);
@@ -775,12 +778,15 @@ inline bool FlushFetchConstants(PPCContext& ctx, const any360::xdk::Memory& m, b
 }
 // sub_826C5BC0 (the draws' wait group): r3 device, r4 its dirty bits. VGT 0x2007 from the device, the copy registers
 // cleared, a wait for the copy, then the group's 4 dwords a bit from the device (+10144) to the registers from 0x2388.
-// Declined when the cursor needs room first (the runtime's make-room).
+// Declined when the cursor needs room first (the runtime's make-room) or the layout leaves a field it reads unread.
 inline bool FlushWaitGroup(PPCContext& ctx, const any360::xdk::Memory& m, bool records) {
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   using namespace detail;
   const uint32_t device = ctx.r3.u32;
-  if (!any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
+  if (!any360::xdk::detail::LayoutHas<any360::xdk::D3dDirty{}>(l, l.command_cursor, l.command_end, l.command_limit,
+                                                                 l.surface_info, l.clip_planes) ||
+      !any360::xdk::IsPlainMemory(device, l.device_bytes))
+    return false;
   uint8_t* d = m.Host(device);
   const uint32_t cursor = At32(d + l.command_cursor);
   if (cursor > RoomLimit(d, records)) return false;
@@ -822,7 +828,7 @@ inline bool FlushState(PPCContext& ctx, const any360::xdk::Memory& m, bool recor
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   using namespace detail;
   const uint32_t device = ctx.r3.u32;
-  if (!any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
+  if (!any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
   uint8_t* d = m.Host(device);
   const uint32_t cursor = At32(d + l.command_cursor), limit = RoomLimit(d, records);
   if (cursor > limit) return false;
@@ -915,7 +921,7 @@ inline bool QueryOcclusion(PPCContext& ctx, const any360::xdk::Memory& m, bool r
   using namespace detail;
   using any360::xdk::IsPlainMemory;
   const uint32_t device = ctx.r3.u32, query = ctx.r4.u32, slot = ctx.r5.u32 << 5;
-  if (!IsPlainMemory(device, l.device_bytes) || !IsPlainMemory(query, l.query_bytes)) return false;
+  if (!any360::xdk::D3dReferenceBits(l) || !IsPlainMemory(device, l.device_bytes) || !IsPlainMemory(query, l.query_bytes)) return false;
   uint8_t* d = m.Host(device);
   const uint8_t* q = m.Host(query);
   const uint32_t cursor = At32(d + l.command_cursor), limit = RoomLimit(d, records), tiles = At32(q + l.query_block_count);
@@ -1019,7 +1025,9 @@ inline bool ConstantList(PPCContext& ctx, const any360::xdk::Memory& m, bool rec
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   using namespace detail;
   const uint32_t device = ctx.r3.u32;
-  if (!any360::xdk::IsPlainMemory(device, l.device_bytes)) return false;
+  if (!any360::xdk::detail::LayoutHas<any360::xdk::D3dDirty{}>(l, l.command_cursor, l.command_end, l.command_limit) ||
+      !any360::xdk::IsPlainMemory(device, l.device_bytes))
+    return false;
   uint8_t* d = m.Host(device);
   const int entries = ConstantListEntries(m, ctx.r4.u32);
   if (entries < 0) return false;
@@ -1259,6 +1267,14 @@ inline bool PatchVertexFetches(PPCContext& ctx, const any360::xdk::Memory& m) {
   return true;
 }
 
+// A shader part's layout, as D3D_LinkShaders reads it: the byte whose low 3 bits at 7 say nothing to link
+// (kNoLinkByteUnread when the title's function has no such test), the word of the counts, the first
+// word of the outputs past the fetch list's own count.
+inline constexpr uint32_t kNoLinkByteUnread = ~0u;
+struct ShaderPartForm {
+  uint32_t no_link_byte = 8, counts = 20, outputs = 9;
+};
+
 namespace detail {
 // sub_826C67A0 (the shaders' link, on a vertex shader copy at `code`, `bytes` of it): `part` the vertex shader's part
 // (+8: its byte's low 3 bits 7, nothing to link; +20: its outputs' count in bits 5-9, bit 18 none to link; its outputs' words after its fetch list: byte 3 the
@@ -1268,16 +1284,18 @@ namespace detail {
 // instructions emptied (sub_826C6618); each input's output has its exports' register made the input's
 // (sub_826C66E8); the outputs past the last input are emptied; the program word gets the last interpolator in bits
 // 20-23. `write` false: only checks that every instruction it would touch is in the copy and every word it reads is
-// plain memory (nothing written).
+// plain memory (nothing written). `kForm`: where the runtime's shader parts keep the byte, the counts and the outputs'
+// words (ShaderPartForm).
+template <ShaderPartForm kForm = ShaderPartForm{}>
 inline bool LinkShaders(const any360::xdk::Memory& m, uint32_t part, uint32_t code, uint32_t bytes, uint32_t pixel,
                         uint32_t& program, bool write) {
   using any360::xdk::IsPlainMemory;
   const auto L32 = [&](uint32_t a) { return At32(m.Host(a)); };
-  if (!IsPlainMemory(part + 8, 24) || (pixel && !IsPlainMemory(pixel + 20, 4))) return false;
-  if ((m.Host(part + 8)[0] & 7) == 7) return true;
-  const uint32_t flags = L32(part + 20);
-  if ((flags & 0x40000u) || (pixel && (L32(pixel + 20) & 0x20000u))) return true;
-  const uint32_t outputs = (flags >> 5) & 0x1F, words = L32(part + 28) + L32(part + 24) + 9;
+  if (!IsPlainMemory(part, 32) || (pixel && !IsPlainMemory(pixel + kForm.counts, 4))) return false;
+  if (kForm.no_link_byte != kNoLinkByteUnread && (m.Host(part + kForm.no_link_byte)[0] & 7) == 7) return true;
+  const uint32_t flags = L32(part + kForm.counts);
+  if ((flags & 0x40000u) || (pixel && (L32(pixel + kForm.counts) & 0x20000u))) return true;
+  const uint32_t outputs = (flags >> 5) & 0x1F, words = L32(part + 28) + L32(part + 24) + kForm.outputs;
   // An output's export instructions: the list at the output word's offset, to its word with bit 12.
   const auto exports = [&](uint32_t output, auto&& each) {
     uint32_t at = part + 4 * (((L32(output) >> 16) & 0xFFF) + outputs + words);
@@ -1303,7 +1321,7 @@ inline bool LinkShaders(const any360::xdk::Memory& m, uint32_t part, uint32_t co
   };
   uint32_t output = part + 4 * words, input = pixel ? pixel + 32 : 0, inputs = 0, last = 0, done = 0;
   if (pixel) {
-    const uint32_t pf = L32(pixel + 20);
+    const uint32_t pf = L32(pixel + kForm.counts);
     last = pf & 0x1F, inputs = (pf >> 5) & 0x1F;
     if (last) --last;
   }
@@ -1326,15 +1344,21 @@ inline bool LinkShaders(const any360::xdk::Memory& m, uint32_t part, uint32_t co
 }  // namespace detail
 
 // sub_826C67A0 as a function (the self-test's): r3 the vertex shader's part, r4 the copy, r5 the program word's
-// address, r6 the pixel shader's part or 0. Declines what it cannot check (an instruction past 64 KB).
+// address, r6 the pixel shader's part or 0. Declines what it cannot check (an instruction past 64 KB). kFirst 4: the
+// runtimes whose function takes the device in r3 and these in r4-r7.
+template <uint32_t kFirst = 3, ShaderPartForm kForm = ShaderPartForm{}>
 inline bool LinkShaders(PPCContext& ctx, const any360::xdk::Memory& m) {
+  static_assert(kFirst == 3 || kFirst == 4, "the vertex shader's part comes in r3 or r4");
+  constexpr bool kDevice = kFirst == 4;
+  const uint32_t part = kDevice ? ctx.r4.u32 : ctx.r3.u32, code = kDevice ? ctx.r5.u32 : ctx.r4.u32;
+  const uint32_t word = kDevice ? ctx.r6.u32 : ctx.r5.u32, pixel = kDevice ? ctx.r7.u32 : ctx.r6.u32;
   uint32_t program = 0;
-  if (!any360::xdk::IsPlainMemory(ctx.r4.u32, 0x10000) || !any360::xdk::IsPlainMemory(ctx.r5.u32, 4) ||
-      !detail::LinkShaders(m, ctx.r3.u32, ctx.r4.u32, 0x10000, ctx.r6.u32, program, false))
+  if (!any360::xdk::IsPlainMemory(code, 0x10000) || !any360::xdk::IsPlainMemory(word, 4) ||
+      !detail::LinkShaders<kForm>(m, part, code, 0x10000, pixel, program, false))
     return false;
-  program = detail::At32(m.Host(ctx.r5.u32));
-  detail::LinkShaders(m, ctx.r3.u32, ctx.r4.u32, 0x10000, ctx.r6.u32, program, true);
-  detail::Set32(m.Host(ctx.r5.u32), program);
+  program = detail::At32(m.Host(word));
+  detail::LinkShaders<kForm>(m, part, code, 0x10000, pixel, program, true);
+  detail::Set32(m.Host(word), program);
   return true;
 }
 
@@ -1357,7 +1381,7 @@ inline bool FlushShaders(PPCContext& ctx, uint8_t* base, const any360::xdk::Memo
   using namespace detail;
   using any360::xdk::IsPlainMemory;
   const uint32_t device = ctx.r3.u32;
-  if (!g_runtime.constant_list || !IsPlainMemory(device, l.device_bytes)) return false;
+  if (!g_runtime.constant_list || !any360::xdk::D3dReferenceBits(l) || !IsPlainMemory(device, l.device_bytes)) return false;
   uint8_t* d = m.Host(device);
   const auto R = [&](uint32_t a) { return At32(m.Host(a)); };
   const uint32_t cursor = At32(d + l.command_cursor), limit = RoomLimit(d, records);
@@ -1580,7 +1604,7 @@ inline bool Clear(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m, 
   const uint32_t device = ctx.r3.u32, rect = ctx.r5.u32, caller_r1 = ctx.r1.u32;
   uint32_t flags = ctx.r4.u32;
   if (!rt.make_room || !rt.clear_target || !rt.restore_viewport || !rt.clear_vertex_shader ||
-      !any360::xdk::IsPlainMemory(device, l.device_bytes) || !any360::xdk::IsPlainMemory(rect, 16) ||
+      !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, l.device_bytes) || !any360::xdk::IsPlainMemory(rect, 16) ||
       !any360::xdk::IsPlainMemory(caller_r1 - 256, 256))
     return false;
   uint8_t* d = m.Host(device);
@@ -1791,7 +1815,7 @@ inline bool ClearTarget(PPCContext& ctx, uint8_t* base, const any360::xdk::Memor
   const int32_t target = ctx.r5.s32, x1 = ctx.r6.s32, y1 = ctx.r7.s32, x2 = ctx.r8.s32, y2 = ctx.r9.s32;
   const double depth = ctx.f1.f64;  // the title's helpers called below may change f1
   if (!rt.make_room || !rt.flush_state || !rt.allocate || !rt.clear_color_pack || !rt.clear_depth_offset ||
-      !rt.clear_depth_scale || !IsPlainMemory(device, l.device_bytes) || !IsPlainMemory(entry - 1200, 1300) ||
+      !rt.clear_depth_scale || !any360::xdk::D3dReferenceBits(l) || !IsPlainMemory(device, l.device_bytes) || !IsPlainMemory(entry - 1200, 1300) ||
       !IsPlainMemory(colors & ~15u, 16) || (target != -1 && uint32_t(target) >= 4))
     return false;
   uint8_t* d = m.Host(device);
@@ -1917,7 +1941,7 @@ inline bool ReplayCommandBuffer(PPCContext& ctx, uint8_t* base, const any360::xd
   const Runtime& rt = g_runtime;
   const uint32_t device = ctx.r3.u32, buffer = ctx.r4.u32, select = ctx.r5.u32, entry = ctx.r1.u32;
   if (!rt.make_room || !rt.restore_viewport || !rt.list_block || !rt.upload_constants || !rt.upload_words ||
-      !rt.flush_shaders || !rt.flush_state || !rt.flush_misc || !rt.flush_waits || !IsPlainMemory(device, l.device_bytes) ||
+      !rt.flush_shaders || !rt.flush_state || !rt.flush_misc || !rt.flush_waits || !any360::xdk::D3dReferenceBits(l) || !IsPlainMemory(device, l.device_bytes) ||
       !IsPlainMemory(buffer, 124) || !IsPlainMemory(entry - 1024, 1024))
     return false;
   uint8_t* d = m.Host(device);
@@ -2106,7 +2130,9 @@ inline bool Fence(PPCContext& ctx, const any360::xdk::Memory& m, bool records) {
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   using namespace detail;
   const uint32_t device = ctx.r3.u32, cursor = ctx.r4.u32;
-  if (!any360::xdk::IsPlainMemory(device, l.device_bytes) || !any360::xdk::IsPlainMemory(cursor + 4, 200)) return false;
+  if (!any360::xdk::D3dReferenceBits(l) || l.fence_scratch == any360::xdk::kD3dUnread ||
+      !any360::xdk::IsPlainMemory(device, l.device_bytes) || !any360::xdk::IsPlainMemory(cursor + 4, 200))
+    return false;
   uint32_t words[48];
   uint8_t* d = m.Host(device);
   const uint32_t n = records ? FenceWords<true>(words, d, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32)
@@ -2147,7 +2173,7 @@ inline bool SwapPacket(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory
   using namespace detail;
   const Runtime& rt = g_runtime;
   const uint32_t device = ctx.r3.u32, quiet = ctx.r4.u32, entry = ctx.r1.u32;
-  if (!rt.make_room || !rt.swap_word || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dSwapExtent(l)) ||
+  if (!rt.make_room || !rt.swap_word || !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dSwapExtent(l)) ||
       !any360::xdk::IsPlainMemory(entry - 1024, 1024))
     return false;
   uint8_t* d = m.Host(device);
@@ -2227,7 +2253,9 @@ inline void AtomicBigEndian(uint8_t* p, F change) {
 // cache flush of the range's pages (COHER_SIZE/BASE 0xA2F, 0xA31 the control, a wait for 0xA31), from another thread
 // the range merged into the device's pending one (+11544, atomically). Then (flag 4 or the resource's bit 21) the
 // locked lines (128 bytes) widened in the resource's +20 (+24 for a mip tail), the address turned into the GPU view
-// (flag 4); the lock count (+0, 256 a lock) raised. r3 back: the address.
+// (flag 4); the lock count (+0, 256 a lock) raised. r3 back: the address, as given in r8 (its 64
+// bits), or the GPU view's sign-extended (the runtime's addis). Declines when the layout leaves a device field
+// it reads unread (D3dLockExtent).
 inline bool ResourceLock(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m, bool records) {
   const any360::xdk::D3dLayout& l = xdk::g_d3d_layout;
   using namespace detail;
@@ -2235,12 +2263,13 @@ inline bool ResourceLock(PPCContext& ctx, uint8_t* base, const any360::xdk::Memo
   const Runtime& rt = g_runtime;
   const uint32_t resource = ctx.r3.u32, wait = ctx.r4.u32, has_tail = ctx.r5.u32, head_base = ctx.r6.u32,
                  tail_base = ctx.r7.u32, size = ctx.r9.u32, flags = ctx.r10.u32, entry = ctx.r1.u32;
-  uint32_t address = ctx.r8.u32;
+  const uint32_t address = ctx.r8.u32;
+  uint64_t result = ctx.r8.u64;
   if (!rt.device_slot || !rt.block_on_fence || !rt.make_room || !IsPlainMemory(resource, 28) ||
       !IsPlainMemory(entry + 84, 4) || !IsPlainMemory(entry - 1024, 1024) || !IsPlainMemory(rt.device_slot, 4))
     return false;
   const uint32_t slot = At32(m.Host(rt.device_slot));
-  if (!IsPlainMemory(slot, 4) || !IsPlainMemory(At32(m.Host(slot)), l.device_bytes) || !IsPlainMemory(ctx.r13.u32 + 256, 4) ||
+  if (!IsPlainMemory(slot, 4) || !IsPlainMemory(At32(m.Host(slot)), xdk::g_d3d_lock_extent) || !IsPlainMemory(ctx.r13.u32 + 256, 4) ||
       !IsPlainMemory(At32(m.Host(ctx.r13.u32 + 256)) + 332, 4))
     return false;
   uint8_t* r = m.Host(resource);
@@ -2282,10 +2311,10 @@ inline bool ResourceLock(PPCContext& ctx, uint8_t* base, const any360::xdk::Memo
       const uint32_t first = offset >> 7, last = (offset + size + 127) >> 7, now = At32(lines);
       Set32(lines, (std::min(first, now >> 16) << 16) | std::max(last, now & 0xFFFF));
     }
-    if (gpu_view) address = GpuAddress(address, 0x1FFFFFFFu) + 0xC0000000u;
+    if (gpu_view) result = uint64_t(int64_t(int32_t(GpuAddress(address, 0x1FFFFFFFu) + 0xC0000000u)));
   }
   AtomicBigEndian<uint32_t>(r, [](uint32_t count) { return count + 256; });
-  ctx.r3.u64 = address;
+  ctx.r3.u64 = result;
   ctx.r1.u64 = entry;
   return true;
 }
@@ -2319,11 +2348,14 @@ inline bool VertexBufferLock(PPCContext& ctx, uint8_t* base, const any360::xdk::
   ctx.r1.u64 = frame;
   ctx.r4.u64 = 10, ctx.r5.u64 = 0, ctx.r6.u64 = address, ctx.r7.u64 = 0, ctx.r8.u64 = address;
   ctx.r9.u64 = size, ctx.r10.u64 = flags;
-  Set32(m.Host(entry + 36), kept), Set32(m.Host(frame + 84), 0x03000000u);
+  uint8_t *const kept_at = m.Host(entry + 36), *const control_at = m.Host(frame + 84);
+  const uint32_t before[2] = {At32(kept_at), At32(control_at)};
+  Set32(kept_at, kept), Set32(control_at, 0x03000000u);
   const bool taken = ResourceLock(ctx, base, m, records);
   if (!taken) {
     ctx.r4.u64 = saved[0], ctx.r5.u64 = kept, ctx.r6.u64 = saved[1], ctx.r7.u64 = saved[2];
     ctx.r8.u64 = saved[3], ctx.r9.u64 = saved[4], ctx.r10.u64 = saved[5];
+    Set32(kept_at, before[0]), Set32(control_at, before[1]);
   }
   ctx.r1.u64 = entry;
   return taken;
@@ -2472,7 +2504,7 @@ inline void SegmentSubmitOrOriginal(PPCContext& ctx, uint8_t* base, GuestFunctio
 // SegmentClose: r3 the device. Its segment (from segment_start to the cursor) ended and submitted, unless the device
 // has none (query_flags' no_segment_mask); the next one opened at the cursor 32-byte aligned (segment_start, the
 // cursor before it), or taken from the allocator past the command buffer's end; with a capture interface set, its top
-// (segment_top) rounded up by top_round_mask (none at 0). The command buffer being recorded (tiling_flags bit 7) or
+// (segment_top) rounded up by top_round_mask (none at 0). The command buffer being recorded (tiling_flags' recording_mask) or
 // tiled (tiled_recording): the runtime's.
 inline bool SegmentClose(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m, const any360::xdk::D3dLayout& l,
                          uint32_t extent) {
@@ -2485,7 +2517,7 @@ inline bool SegmentClose(PPCContext& ctx, uint8_t* base, const any360::xdk::Memo
   uint8_t* d = m.Host(device);
   uint32_t cursor = At32(d + l.command_cursor) + 4;
   if (!(d[l.query_flags] & l.no_segment_mask)) {
-    if ((d[l.tiling_flags] & 0x80) || At32(d + l.tiled_recording)) return false;
+    if ((d[l.tiling_flags] & l.recording_mask) || At32(d + l.tiled_recording)) return false;
     const uint32_t start = At32(d + l.segment_start);
     ctx.r3.u64 = device, ctx.r4.u64 = cursor;
     if (!SegmentEnd(ctx, m, l, extent)) {
@@ -2523,7 +2555,7 @@ inline void SegmentCloseOrOriginal(PPCContext& ctx, uint8_t* base, GuestFunction
 }
 
 // The kick (RingMakeSpace; The Simpsons Game sub_82457CC8): r3 device -> r3 the command buffer's cursor. Unless the
-// command buffer is recorded (tiling_flags bit 7) or tiled (tiled_recording): the segment written so far
+// command buffer is recorded (tiling_flags' recording_mask) or tiled (tiled_recording): the segment written so far
 // (Runtime::pending_segment) submitted after a 4-dword block from Runtime::allocate (on segment_chain). Then the
 // segment closed (Runtime::segment_close); unless recorded, with the title's kick_wait_switch set and query_flags'
 // direct_scratch_mask clear, a wait on the fence before the last (segment_counter - 2) and the mask set.
@@ -2538,7 +2570,7 @@ inline bool Kick(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m, c
     return false;
   uint8_t* d = m.Host(device);
   ctx.r1.u64 = frame;
-  if (!At32(d + l.tiled_recording) && !(d[l.tiling_flags] & 0x80)) {
+  if (!At32(d + l.tiled_recording) && !(d[l.tiling_flags] & l.recording_mask)) {
     Call(ctx, base, rt.pending_segment, device, frame + 84, frame + 80);
     if (const uint32_t dwords = At32(m.Host(frame + 80))) {
       if (const uint32_t end = uint32_t(Call(ctx, base, rt.allocate, device, 4, 4))) {
@@ -2549,7 +2581,7 @@ inline bool Kick(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m, c
   }
   ctx.r3.u64 = device;
   rt.segment_close(ctx, base);
-  if (!(d[l.tiling_flags] & 0x80) && At32(m.Host(rt.kick_wait_switch)) && !(d[l.query_flags] & l.direct_scratch_mask)) {
+  if (!(d[l.tiling_flags] & l.recording_mask) && At32(m.Host(rt.kick_wait_switch)) && !(d[l.query_flags] & l.direct_scratch_mask)) {
     Call(ctx, base, rt.block_on_fence, device, At32(d + l.segment_counter) - 2, 0, 0);
     d[l.query_flags] |= uint8_t(l.direct_scratch_mask);
   }
@@ -2700,7 +2732,8 @@ inline bool BeginTiledRecording(PPCContext& ctx, uint8_t* base, const any360::xd
   using namespace detail;
   const Runtime& rt = g_runtime;
   const uint32_t device = ctx.r3.u32, entry = ctx.r1.u32;
-  if (!rt.make_room || !rt.list_block || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) ||
+  if (!rt.make_room || !rt.list_block || !any360::xdk::D3dReferenceBits(l) ||
+      !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) ||
       !any360::xdk::IsPlainMemory(entry - 1024, 1024))
     return false;
   uint8_t* d = m.Host(device);
@@ -2748,7 +2781,7 @@ inline bool EndTiledRecording(PPCContext& ctx, uint8_t* base, const any360::xdk:
   const Runtime& rt = g_runtime;
   const uint32_t device = ctx.r3.u32, flags = ctx.r5.u32, entry = ctx.r1.u32, frame = entry - 176;
   if (!rt.pending_segment || !rt.allocate || !rt.fence || !rt.segment_submit || !rt.tiled_callback ||
-      !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) || !any360::xdk::IsPlainMemory(entry - 1024, 1024))
+      !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) || !any360::xdk::IsPlainMemory(entry - 1024, 1024))
     return false;
   uint8_t* d = m.Host(device);
   ctx.r1.u64 = frame;
@@ -2852,7 +2885,7 @@ inline bool BeginTiling(PPCContext& ctx, uint8_t* base, const any360::xdk::Memor
   const double depth = ctx.f1.f64;
   if (!rt.set_predication || !rt.viewport_of || !rt.scissor_of || !rt.set_viewport || !rt.clear ||
       !rt.restore_viewport || !rt.begin_tiled_recording || !rt.list_block || !rt.make_room || !rt.tiling_surface ||
-      !rt.tiling_rect || count > 15 || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) ||
+      !rt.tiling_rect || count > 15 || !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) ||
       !any360::xdk::IsPlainMemory(entry - 1024, 1024 + 40) || !any360::xdk::IsPlainMemory(rects, 16 * count + 4) ||
       any360::xdk::detail::Overlap(rects, 16 * count + 4, device, any360::xdk::D3dTilingExtent(l)) ||
       (color && !any360::xdk::IsPlainMemory(color & ~15u, 16)) || PixCallbackSet(m))
@@ -2984,7 +3017,7 @@ inline bool EndTiling(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory&
   const double depth = ctx.f1.f64;
   if (!rt.set_predication || !rt.tile_samples || !rt.resolve || !rt.make_room || !rt.fence || !rt.list_block ||
       !rt.end_tiled_recording || !rt.viewport_of || !rt.tiling_failed || !rt.tiled_callback || !rt.tiling_surface ||
-      !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) || !any360::xdk::IsPlainMemory(entry - 1024, 1024))
+      !any360::xdk::D3dReferenceBits(l) || !any360::xdk::IsPlainMemory(device, any360::xdk::D3dTilingExtent(l)) || !any360::xdk::IsPlainMemory(entry - 1024, 1024))
     return false;
   uint8_t* d = m.Host(device);
   if (!rects && target) rects = device + l.tile_rects;
@@ -3204,7 +3237,7 @@ inline bool Resolve(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory& m
   uint32_t point = ctx.r7.u32, colors = ctx.r10.u32;
   const double depth = ctx.f1.f64;
   if (!rt.make_room || !rt.surface_level || !rt.resolve_clear_color || !rt.resolve_clear_depth || !rt.allocate ||
-      !rt.restore_viewport || !rt.release_block || !IsPlainMemory(device, l.device_bytes) || !IsPlainMemory(texture, 52) ||
+      !rt.restore_viewport || !rt.release_block || !any360::xdk::D3dReferenceBits(l) || !IsPlainMemory(device, l.device_bytes) || !IsPlainMemory(texture, 52) ||
       !IsPlainMemory(frame, 384 + 104) || Overlap(texture, 52, device, l.device_bytes) ||
       (rect && !IsPlainMemory(rect, 16)) || (point && !IsPlainMemory(point, 8)) || (colors && !IsPlainMemory(colors & ~0xFu, 16)))
     return false;
@@ -3441,7 +3474,9 @@ inline bool QueryIssue(PPCContext& ctx, uint8_t* base, const any360::xdk::Memory
   namespace record = any360::xdk::record;
   const Runtime& rt = g_runtime;
   const uint32_t query = ctx.r3.u32, flags = ctx.r4.u32, caller_r1 = ctx.r1.u32;
-  if (!rt.make_room || !rt.query_occlusion || !any360::xdk::IsPlainMemory(query, l.query_bytes)) return false;
+  if (!rt.make_room || !rt.query_occlusion || !any360::xdk::D3dReferenceBits(l) ||
+      !any360::xdk::IsPlainMemory(query, l.query_bytes))
+    return false;
   uint8_t* q = m.Host(query);
   const uint32_t device = At32(q);
   if (!any360::xdk::IsPlainMemory(device, l.device_bytes) || Overlap(query, l.query_bytes, device, l.device_bytes) ||
@@ -3593,14 +3628,23 @@ inline void LinkShadersOrOriginal(PPCContext& ctx, uint8_t* base, GuestFunction 
   if (m.base == base && DrawHelpers() && LinkShaders(ctx, m)) return;
   original(ctx, base);
 }
+// The same for a runtime whose function takes its arguments, or lays its shader parts out, otherwise (tools/
+// d3d_link_shaders.py reads the four from the title's code and prints the line to bind and the self-test's).
+template <uint32_t kFirst, uint32_t kNoLinkByte, uint32_t kCounts, uint32_t kOutputs>
+inline void LinkShadersWith(PPCContext& ctx, uint8_t* base, GuestFunction original) {
+  const any360::xdk::Memory& m = xdk::g_memory;
+  if (m.base == base && DrawHelpers() && LinkShaders<kFirst, ShaderPartForm{kNoLinkByte, kCounts, kOutputs}>(ctx, m)) return;
+  original(ctx, base);
+}
 
 }  // namespace any360::host::rexglue::d3d_draw
 ANY360_IMAGE_LOCAL_END
 
 // The guest function at `address` runs the D3D handler `handler` of this file, its own code the fallback:
 //   ANY360_D3D_BIND(82816A00, LinkShadersOrOriginal)
-#define ANY360_D3D_BIND(address, handler)                                                                  \
+// (variadic: a handler's template arguments hold commas)
+#define ANY360_D3D_BIND(address, ...)                                                                      \
   extern "C" void __imp__sub_##address(PPCContext& __restrict ctx, uint8_t* base);                         \
   extern "C" void sub_##address(PPCContext& __restrict ctx, uint8_t* base) {                               \
-    ::any360::host::rexglue::d3d_draw::handler(ctx, base, &__imp__sub_##address);                          \
+    ::any360::host::rexglue::d3d_draw::__VA_ARGS__(ctx, base, &__imp__sub_##address);                      \
   }

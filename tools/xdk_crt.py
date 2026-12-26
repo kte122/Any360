@@ -19,7 +19,8 @@ Writes a C++ file of bindings:
   ANY360_XDK_BIND_WITH(82ABF4B8, CrtCtypeNative, &kCtype_82ABF4B8)
   ANY360_XDK_BIND(82AB5EC8, CrtFloorNative)
 
-The natives run only with --any360_xdk_unchecked=true until their in-game check (--any360_xdk_verify=true) is done.
+A native not yet checked in game (--any360_xdk_verify=true; docs/coverage/verified_handlers.json) runs only with
+--any360_xdk_unchecked=true.
 
   python -I tools/xdk_crt.py --generated <title's generated folder> --out <file.cpp> [--json <file.json>]
       [--except <address>,...]   functions the title still binds to a copy of its own, left out until it drops it
@@ -44,9 +45,12 @@ import sys
 from pathlib import Path
 
 SIGNATURES = Path(__file__).resolve().parent / 'xdk_crt_signatures.json'
+DATABASE = Path(__file__).resolve().parent.parent / 'db' / 'xdk.json'
 # The macros that define a guest function, in generated code (DEFINE) and in a title's own sources (DEFINED).
 DEFINITION_MACROS = ('DEFINE_REX_FUNC', 'PPC_FUNC_IMPL', 'REX_FUNC')
 DEFINE = re.compile(r'^(?:%s)\((?:__imp__)?sub_([0-9A-F]{8})\)' % '|'.join(DEFINITION_MACROS))
+# Any function's definition, a guest function's or a register save helper's (__savevmx_98...): it ends the one before.
+ANY_DEFINE = re.compile(r'^(?:%s)\(' % '|'.join(DEFINITION_MACROS))
 ASM = re.compile(r'^\s*// ([a-z].*?)\s*$')
 HELPER = re.compile(r'\b(__(?:save|rest)(?:gpr|fpr|vmx)\w*?_\d+)\(ctx, base\)')
 LIS = re.compile(r'^lis (r\d+),(-?\d+)$')
@@ -59,9 +63,8 @@ HANDLERS = {'floor': 'CrtFloorNative', 'ceil': 'CrtCeilNative', 'uint64_to_doubl
             '_stricmp': 'CrtStricmp', 'strncmp': 'CrtStrncmp', 'strstr': 'CrtStrstr',
             'strlen_words': 'CrtStrlenWordsNative', 'wcschr': 'CrtWcschrNative', 'wcsstr': 'CrtWcsstrNative',
             'd3d_wait_step': 'D3dGpuWaitStep'}
-# The kinds whose natives run only with --any360_xdk_unchecked=true (any360/host/xdk_natives.h), the only kinds a
-# merged build (closed_prefix) is bound as.
-GATED = {'floor', 'ceil', 'uint64_to_double', 'memcpy_s', 'memmove_s', 'strlen_words', 'wcschr', 'wcsstr',
+# The only kinds a merged build (closed_prefix) is bound as.
+MERGED_KINDS = {'floor', 'ceil', 'uint64_to_double', 'memcpy_s', 'memmove_s', 'strlen_words', 'wcschr', 'wcsstr',
          'asin_acos', 'exp', '_wcsicmp_unchecked'}
 # Kinds whose native reads the build's table: the address r11 holds after the function's lis / addi pair.
 TABLES = {'asin_acos': ('CrtAsinAcosNative', 'CrtAsinBuild'), 'exp': ('CrtExpNative', 'CrtExpBuild')}
@@ -100,11 +103,11 @@ def functions(generated):
         address, body = None, []
         with open(path, encoding='utf-8', errors='replace') as f:
             for line in f:
-                m = DEFINE.match(line)
-                if m:
+                if ANY_DEFINE.match(line):
                     if address is not None:
                         yield address, body
-                    address, body = int(m.group(1), 16), []
+                    m = DEFINE.match(line)
+                    address, body = int(m.group(1), 16) if m else None, []
                     continue
                 if address is None:
                     continue
@@ -339,7 +342,8 @@ def closed_prefix(address, body, norm, length):
     return cut
 
 
-def recognise(generated, signatures=None):
+def recognise(generated, signatures=None, seen=None):
+    """The functions found; `seen`, when given, receives the address of every function of the generated code."""
     signatures = signatures or load_signatures()
     by_hash = {s['sha256']: s for s in signatures['functions']}
     lengths = sorted({s['length'] for s in signatures['functions'] if s.get('length')})
@@ -349,6 +353,8 @@ def recognise(generated, signatures=None):
     wrappers = {}
     logs, pow_calls = {}, {}  # pow's logs by address; each pow's callees
     for address, body in functions(generated):
+        if seen is not None:
+            seen.add(address)
         if not body:
             continue
         text = ' '.join(i for i, _ in body)
@@ -361,12 +367,14 @@ def recognise(generated, signatures=None):
             found.append((address, 'ctype', {'locale': regs['r11'], 'mask': c[1]}))
             continue
         s = by_hash.get(digest(norm))
+        merged = False
         if not s:
             for length in lengths:
                 cut = closed_prefix(address, body, norm, length)
                 s = by_hash.get(digest(cut)) if cut else None
-                if s and s.get('length') == length and s['kind'] in GATED:
+                if s and s.get('length') == length and s['kind'] in MERGED_KINDS:
                     body = body[:length]
+                    merged = True
                     break
                 s = None
         if s:
@@ -376,7 +384,10 @@ def recognise(generated, signatures=None):
                 parse[address] = build
                 found.append((address, s['kind'] + ' core', build))
             elif s['kind'] in TABLES:
-                found.append((address, s['kind'], {'table': table_base(body)}))
+                table = {'table': table_base(body)}
+                if merged and s.get('merged_handler'):
+                    table['handler'] = s['merged_handler']
+                found.append((address, s['kind'], table))
             elif s['kind'] == 'pow':
                 found.append((address, 'pow', pow_build(body)))
                 pow_calls[address] = [int(i[3:], 16) for i, _ in body if i.startswith('bl 0x')]
@@ -437,12 +448,34 @@ def recognise(generated, signatures=None):
     return sorted(found)
 
 
+def known_missing(found, seen, database=None):
+    """[(address, name)] of the functions db/xdk.json has in this title for this tool to bind, in the generated code
+    and not found there. The title is the one with the most of the found addresses."""
+    if database is None:
+        database = json.loads(DATABASE.read_text(encoding='utf-8'))
+    titles = {}
+    for entry in database:
+        if entry.get('any360') != 'native' or not (entry['name'] in HANDLERS or 'xdk_crt.py' in entry.get('note', '')):
+            continue
+        for title, addresses in entry['titles'].items():
+            for address in [addresses] if isinstance(addresses, str) else addresses:
+                titles.setdefault(title, {})[int(address, 16)] = entry['name']
+    bound = {f[0] for f in found}
+    title = max(titles, key=lambda t: len(bound & set(titles[t])), default=None)
+    if title is None or not bound & set(titles[title]):
+        return []
+    return sorted((a, n) for a, n in titles[title].items() if a in seen and a not in bound)
+
+
+def bound_addresses(text):
+    return {int(a, 16) for a in re.findall(r'^ANY360_XDK_BIND(?:_WITH)?\(([0-9A-F]{8}),', text, re.M)}
+
+
 def render(found):
     lines = ['// Generated by tools/xdk_crt.py from the title\'s generated code: the C runtime functions bound on',
              '// Any360\'s natives (any360/host/xdk_natives.h), found by their instructions. Do not edit.',
-             '// floor, ceil, uint64_to_double, memcpy_s, memmove_s, _strtoi64, strlen_words, wcschr, wcsstr, asin_acos,\n'
-             '// exp and _wcsicmp_unchecked run as host routines only with --any360_xdk_unchecked=true (their in-game check is\n'
-             '// pending).']
+             '// _strtoi64, _wcsicmp_unchecked and the merged asin_acos run as host routines only with\n'
+             '// --any360_xdk_unchecked=true (their in-game check is pending).']
     if not found:
         lines.append('// None in this title.')
         return '\n'.join(lines) + '\n'
@@ -468,6 +501,7 @@ def render(found):
             lines.append('ANY360_XDK_BIND_WITH(%s, CrtPowNative, &kPow_%s)' % (a, a))
         elif kind in TABLES:
             handler, build = TABLES[kind]
+            handler = p.get('handler', handler)
             lines.append('static const ::any360::xdk::%s kTable_%s{0x%08X};  // %s' % (build, a, p['table'], kind))
             lines.append('ANY360_XDK_BIND_WITH(%s, %s, &kTable_%s)' % (a, handler, a))
         else:
@@ -502,9 +536,9 @@ def learn(generated, specs):
     return 0
 
 
-# How a title's own sources bind a function: its bind macros (ANY360_XDK_BIND, CRACKDOWN_BIND ...), the runtime's
+# How a title's own sources bind a function: its bind macros (ANY360_XDK_BIND, SONIC06_BIND_D3D ...), the runtime's
 # hooks, a definition of the weak symbol itself, or one by the generated code's own macros (DEFINED).
-BOUND = (re.compile(r'\b[A-Z][A-Z0-9_]*_BIND(?:_WITH)?\(\s*(?:0x)?([0-9A-Fa-f]{8})\b'),
+BOUND = (re.compile(r'\b[A-Z][A-Z0-9_]*_BIND(?:_[A-Z0-9_]+)?\(\s*(?:0x)?([0-9A-Fa-f]{8})\b'),
          re.compile(r'\bREX_HOOK\w*\(\s*(?:sub_)?(?:0x)?([0-9A-Fa-f]{8})\b'),
          re.compile(r'extern\s+"C"\s+void\s+sub_([0-9A-Fa-f]{8})\s*\('))
 # A definition by one of those macros: its body follows, which a declaration (REX_FUNC(sub_X);) does not have. Read with
@@ -539,6 +573,22 @@ def bound_in(list_file, source_dir, generated):
     return found
 
 
+def source_options(parser):
+    """The options every binding tool names the title's own sources with (layer/host/rexglue/CMakeLists.txt)."""
+    parser.add_argument('--sources')
+    parser.add_argument('--source-dir', default='.')
+
+
+def left_to_title(tool, functions, args):
+    """The addresses among `functions` ((name, address) of what `tool` would bind) that the title's own sources bind, one
+    line printed for each: a native a title does without always shows in the build's log."""
+    own = bound_in(args.sources, args.source_dir, args.generated) if args.sources else set()
+    left = [(name, address) for name, address in functions if address in own]
+    for name, address in left:
+        print('%s: %s 0x%08X left to the title: its own sources bind it' % (tool, name, address))
+    return {address for _, address in left}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--generated', required=True)
@@ -546,24 +596,34 @@ def main(argv=None):
     p.add_argument('--json')
     p.add_argument('--learn', nargs='+')
     p.add_argument('--except', dest='excluded', default='')
-    p.add_argument('--sources')
-    p.add_argument('--source-dir', default='.')
+    source_options(p)
     p.add_argument('--module', action='store_true')
     args = p.parse_args(argv)
     try:
         if args.learn:
             return learn(args.generated, args.learn)
-        found = recognise(args.generated)
+        seen = set()
+        found = recognise(args.generated, seen=seen)
         excluded = {int(a, 16) for a in args.excluded.replace(';', ',').split(',') if a.strip()}
-        if args.sources:
-            excluded |= bound_in(args.sources, args.source_dir, args.generated)
+        missing = [(a, n) for a, n in known_missing(found, seen) if a not in excluded]
+        ours = [(k, a) for a, k, _ in found if a not in excluded and not (args.module and k == 'd3d_wait_step')]
+        excluded |= left_to_title('xdk_crt', ours + [(n, a) for a, n in missing], args)
         found = [f for f in found if f[0] not in excluded and not (args.module and f[1] == 'd3d_wait_step')]
     except Unrecognised as e:
         print('xdk_crt: ' + str(e), file=sys.stderr)
         return 1
+    missing = [(a, n) for a, n in missing if a not in excluded]
+    if missing:
+        print('xdk_crt: NOT BOUND, in db/xdk.json for this title but no known build here: '
+              + ', '.join('%s 0x%08X' % (n, a) for a, n in missing), file=sys.stderr)
     if args.out:
         text = render(found)
         out = Path(args.out)
+        if out.exists():
+            lost = bound_addresses(out.read_text(encoding='utf-8')) - {f[0] for f in found} - excluded
+            if lost:
+                print('xdk_crt: LOST, bound by the last run and not by this one: '
+                      + ', '.join('0x%08X' % a for a in sorted(lost)), file=sys.stderr)
         if not out.exists() or out.read_text(encoding='utf-8') != text:
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding='utf-8')

@@ -48,6 +48,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -61,11 +62,13 @@
 
 #include "any360/gfx/command_processor.h"
 #include "any360/gfx/frame_counter.h"
+#include "any360/gfx/slow_frames.h"
 #include "any360/gfx/vulkan/presenter.h"
 #include "any360/gfx/vulkan/renderer.h"
 #include "any360/sys/graphics.h"
 #include "any360/sys/guest_writes.h"
 #include "any360/sys/objects.h"
+#include "any360/sys/wait_lanes.h"
 #include "any360/sys/xam.h"
 
 #ifdef _WIN32
@@ -463,6 +466,11 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
     Report();
   }
 
+  void SetSlowFrames(bool on) {
+    slow_frames_on_ = on && log_;
+    sys::g_wait_lanes.SetOn(slow_frames_on_);
+  }
+  bool slow_frames_on_ = false;
   void SetScreenshotPath(std::string path) { screenshot_path_ = std::move(path); }
   ~PresentingRenderer() override {
     {
@@ -541,6 +549,7 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
     if (screenshot_path_.empty()) return;
     if (burst_left_) BurstFrame();
     if (++screenshot_poll_ % 15) return;
+    const sys::WaitScope waits(sys::WaitCause::kScreenshot);
     std::error_code error;
     const std::filesystem::path burst_trigger = screenshot_path_ + ".burst";
     if (!burst_left_ && std::filesystem::exists(burst_trigger, error)) {
@@ -566,6 +575,8 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
   // flag or its key) shows it: the presenter draws it on the swapchain image, not on this frame; a title's own
   // show_fps leaves its screenshots as they were.
   void WriteScreenshot(const std::string& path) {
+    const sys::WaitScope waits(sys::WaitCause::kScreenshot);
+    recorder_.Picture();
     std::vector<uint32_t> pixels;
     bool ok = ReadFrame(pixels) && pixels.size() == size_t(frame().width) * frame().height;
     if (ok && composite_fps_.load(std::memory_order_relaxed) && show_fps_.load(std::memory_order_relaxed)) {
@@ -581,6 +592,8 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
 
   // One frame of a burst: read back, halved (2x2 averaged), queued for the writer thread.
   void BurstFrame() {
+    const sys::WaitScope waits(sys::WaitCause::kScreenshot);
+    recorder_.Picture();
     std::vector<uint32_t> pixels;
     const uint32_t w = frame().width, h = frame().height;
     if (!ReadFrame(pixels) || pixels.size() != size_t(w) * h || w < 2 || h < 2) return;
@@ -703,6 +716,45 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
     return text;
   }
 
+  // The frame that ends now: its split by cause (gfx/slow_frames.h).
+  void CountSlowFrame(std::chrono::steady_clock::time_point now, const FrameMarks& marks) {
+    const FrameMarks& l = last_marks_;
+    gfx::FrameCost counts;
+    counts.uploads = marks.uploads - l.uploads, counts.images = marks.images - l.images;
+    counts.staging = marks.staging - l.staging, counts.staging_bytes = marks.staging_bytes - l.staging_bytes;
+    counts.pipelines = marks.pipelines - l.pipelines, counts.allocations = marks.memory_allocs - l.memory_allocs;
+    counts.file_reads = marks.file_reads - l.file_reads;
+    recorder_.Close(sys::WaitClock(now), card_frames(),
+                    {int64_t(marks.ns_load - l.ns_load), int64_t(marks.ns_create - l.ns_create),
+                     int64_t(marks.ns_staging - l.ns_staging)},
+                    counts, slowest_);
+  }
+  // The start of the local day on sys::WaitClock.
+  static int64_t MidnightOnWaitClock() {
+    const auto now = std::chrono::system_clock::now();
+    const int64_t clock = sys::WaitClock();
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    std::tm day{};
+#ifdef _WIN32
+    localtime_s(&day, &seconds);
+#else
+    localtime_r(&seconds, &day);
+#endif
+    const int64_t part = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        now - std::chrono::system_clock::from_time_t(seconds)).count();
+    return clock - part - int64_t(day.tm_hour * 3600 + day.tm_min * 60 + day.tm_sec) * 1000000000;
+  }
+  void LogSlowFrames() {
+    constexpr uint32_t kShown = 3;
+    char text[1536];
+    if (slowest_.FormatPeriod(text, sizeof text)) log_(text);
+    for (uint32_t i = 0; i < kShown; ++i) {
+      if (slowest_.FormatFrame(i, text, sizeof text)) log_(text);
+    }
+    if (slowest_.FormatEnds(MidnightOnWaitClock(), text, sizeof text)) log_(text);
+    slowest_.Reset();
+  }
+
   // Frames per second and the renderer's cost per frame since the last report.
   void Report() {
     if (hitch_) hitch_->Frame();
@@ -727,6 +779,7 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
       slow_frames_ += interval > 1000.0 / 60.0;
       very_slow_frames_ += interval > 1000.0 / 20.0;
     }
+    if (slow_frames_on_) CountSlowFrame(now, marks);
     last_frame_ = now;
     last_marks_ = marks;
     if (show_fps_.load(std::memory_order_relaxed)) {
@@ -742,6 +795,8 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
     }
     const double seconds = std::chrono::duration<double>(now - since_).count();
     if (seconds < stats_seconds_) return;
+    const sys::WaitScope waits(sys::WaitCause::kReport);
+    if (slow_frames_on_) LogSlowFrames();
     LogPeriodTotals(marks, seconds);
     const gfx::vk::RendererStats& s = stats();
     const double n = double(frames_ - 1), ms = 1e6 * n;
@@ -850,6 +905,11 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
                   (s.ns_submit - last_.ns_submit) / ms, (s.ns_resolves - last_.ns_resolves) / ms,
                   (s.ns_swaps - last_.ns_swaps) / ms, guest_memory_in_place() ? "in place" : "copied");
     log_(std::string(line) + "; " + TakeFrameTimes() + "; " + SlowestFrame());
+    std::snprintf(line, sizeof(line),
+                  "Any360: draws per frame in the title's own MSAA: %.0f at 2x, %.0f at 4x, of %.0f; host MSAA %u, render scale %u",
+                  (s.draws_guest_2x - last_.draws_guest_2x) / n, (s.draws_guest_4x - last_.draws_guest_4x) / n,
+                  (s.draws - last_.draws) / n, msaa(), resolution_scale());
+    log_(line);
     {
       const double batches = double(s.gpu_batches - last_.gpu_batches);
       char gpu[256];
@@ -1129,8 +1189,8 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
   // (the flag or the key), which puts it in screenshots too; the screenshot key pressed.
   std::atomic<bool> show_fps_{false}, composite_fps_{false}, screenshot_key_{false};
   std::unique_ptr<diagnostics::HitchTracer> hitch_;  // any360_hitch_trace_ms
-  void StartHitchTracer(int threshold_ms, const std::string& folder) {
-    hitch_ = std::make_unique<diagnostics::HitchTracer>(double(threshold_ms), folder, 5, log_);
+  void StartHitchTracer(int threshold_ms, const std::string& folder, int after_seconds) {
+    hitch_ = std::make_unique<diagnostics::HitchTracer>(double(threshold_ms), folder, 5, log_, double(after_seconds));
   }
  private:
   uint64_t overlay_frames_ = 0, overlay_busy_ = 0;
@@ -1167,6 +1227,8 @@ class PresentingRenderer : public gfx::vk::VulkanRenderer {
     return 0;
   }
   double worst_ms_ = 0;
+  gfx::SlowFrames slowest_;     // any360_slow_frames
+  gfx::FrameRecorder recorder_;
   FrameMarks last_marks_, worst_cost_;  // the last frame's counters; the cost of the period's slowest frame
   FrameMarks period_marks_;             // the counters at the last report (zero before the first)
   bool period_marks_whole_ = false;     // a report was made: the next period starts at it
@@ -1549,17 +1611,28 @@ bool StartGraphics(const GraphicsOptions& options, std::string& error) {
   binding->capture_kicks = std::max(1u, options.capture_kicks);
   binding->log = options.log;
   step("with the device");
+  bool scale_known = true, msaa_known = true;
+  const uint32_t resolution_scale = RenderScaleOver(RenderScaleSetting(), options.resolution_scale, scale_known);
+  const uint32_t msaa_samples = MsaaSamplesOver(MsaaSamplesSetting(), options.msaa_samples, msaa_known);
+  if (!scale_known && options.log) {
+    options.log("Any360: any360_render_scale=" + std::to_string(RenderScaleSetting()) + " is not 0 to 4: left as the title sets it");
+  }
+  if (!msaa_known && options.log) {
+    options.log("Any360: any360_msaa_samples=" + std::to_string(MsaaSamplesSetting()) +
+                " is not 0, 1, 2, 4 or 8: left as the title sets it");
+  }
   binding->renderer = std::make_unique<PresentingRenderer>(binding->device, physical, binding->window, title_window,
-                                                          options.log, options.stats_seconds, options.resolution_scale);
+                                                          options.log, options.stats_seconds, resolution_scale);
   step("with the device and the renderer");
   binding->renderer->SetPipelineCache(options.pipeline_cache_path);
   binding->renderer->SetScreenshotPath(options.screenshot_path);
+  binding->renderer->SetSlowFrames(SlowFramesSetting());
   // The frame counter: the title's own setting (GraphicsOptions::show_fps) or --any360_fps_overlay, for every title.
   binding->renderer->composite_fps_ = FpsOverlay();
   binding->renderer->show_fps_ = options.show_fps || binding->renderer->composite_fps_.load();
   if (binding->renderer->show_fps_.load() && options.log) options.log("Any360: frame counter drawn over the picture");
   if (const int hitch_ms = HitchTraceMs(); hitch_ms > 0) {
-    binding->renderer->StartHitchTracer(hitch_ms, HitchTraceFolder());
+    binding->renderer->StartHitchTracer(hitch_ms, HitchTraceFolder(), HitchTraceAfterSeconds());
   }
   if (const int seconds = ProfileSeconds(); seconds > 0) {
     static std::unique_ptr<diagnostics::Profiler> profiler;  // for the process's life
@@ -1567,7 +1640,7 @@ bool StartGraphics(const GraphicsOptions& options, std::string& error) {
                                                        options.log);
   }
   binding->renderer->SetAsyncPipelines(options.async_pipelines);
-  binding->renderer->SetMsaa(options.msaa_samples);
+  binding->renderer->SetMsaa(msaa_samples);
   {
     bool known = true;
     const std::string setting = GuestMsaaOneSampleSetting();
@@ -1768,6 +1841,7 @@ void SetVblankHz(double hz) {
 uint64_t GpuProgress() { return g_binding ? g_binding->cp->Progress() : 0; }
 
 void WaitGpuProgress(uint64_t seen, uint32_t timeout_us) {
+  const sys::WaitScope waits(sys::WaitCause::kCardStep);
   if (g_binding) g_binding->cp->WaitProgress(seen, std::chrono::microseconds(timeout_us));
 }
 
@@ -1907,7 +1981,8 @@ void ReportRuntimeFrames(std::function<void(const std::string&)> log, double sec
   g_runtime_frames_log = std::move(log);
   g_runtime_frames_seconds = std::max(0.5, seconds);
   if (const int hitch_ms = HitchTraceMs(); hitch_ms > 0 && !g_runtime_hitches) {
-    g_runtime_hitches = std::make_unique<diagnostics::HitchTracer>(double(hitch_ms), HitchTraceFolder(), 5, g_runtime_frames_log);
+    g_runtime_hitches = std::make_unique<diagnostics::HitchTracer>(double(hitch_ms), HitchTraceFolder(), 5, g_runtime_frames_log,
+                                                                 double(HitchTraceAfterSeconds()));
   }
   if (const int profile = ProfileSeconds(); profile > 0 && !g_runtime_profiler) {
     g_runtime_profiler = std::make_unique<diagnostics::Profiler>(double(ProfileAfterSeconds()), double(profile),

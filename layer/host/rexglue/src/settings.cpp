@@ -2,6 +2,7 @@
 #include "any360/host/players.h"
 #include "any360/host/keyboard_binds.h"
 #include "any360/host/usage.h"
+#include "any360/host/xdk_natives.h"
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -23,6 +24,7 @@
 #include "any360/sys/net.h"
 #include "any360/sys/objects.h"
 #include "any360/sys/scheduler.h"
+#include "any360/sys/threading.h"
 #include "any360/sys/stop_signals.h"
 #include "any360/sys/timer_resolution.h"
 #include "any360/sys/exit_trace.h"
@@ -75,10 +77,17 @@ REXCVAR_DEFINE_INT32(any360_stop_signal_seconds, 15, "Kernel",
 REXCVAR_DEFINE_INT32(any360_hitch_trace_ms, 0, "GPU",
                      "Any360: a frame of play longer than this many milliseconds has every thread's stack sampled until "
                      "it ends, and hitch_<n>.txt says what each thread did meanwhile (any360/host/hitch_tracer.h); 0: off");
+REXCVAR_DEFINE_BOOL(any360_slow_frames, false, "GPU",
+                    "Any360: each frame report also splits its three slowest frames by cause: the threads' work and waits, "
+                    "the card's time for that frame, our own screenshots apart (any360/gfx/slow_frames.h)");
 REXCVAR_DEFINE_BOOL(any360_fps_overlay, false, "GPU",
                     "Any360: a frame counter drawn by Any360 over the title's picture, top left (frames per second, frame "
                     "time and its slowest, median and 10% / 1% lows, GPU time a frame, command processor idle share); "
                     "every title on any360::gfx, nothing done when off");
+REXCVAR_DEFINE_INT32(any360_hitch_trace_after, 0, "GPU",
+                     "Any360: with any360_hitch_trace_ms, slow frames are traced from this many seconds on, at most one "
+                     "every 2 s, whatever the frames before took; 0: after 300 frames in a row under half that time "
+                     "(never reached by a title whose steady frames are longer)");
 REXCVAR_DEFINE_STRING(any360_hitch_trace_folder, "logs", "GPU", "Any360: the folder the hitch tracer's reports go to");
 REXCVAR_DEFINE_STRING(any360_upscale, "", "GPU",
                       "Any360: how frames are scaled to a window larger than them: linear (a linear blit) or fsr1 (FSR 1: "
@@ -87,6 +96,11 @@ REXCVAR_DEFINE_STRING(any360_upscale, "", "GPU",
 REXCVAR_DEFINE_DOUBLE(any360_fsr_sharpness, -1.0, "GPU",
                       "Any360: FSR 1's sharpening, in stops of reduction (0 the sharpest, 0.2 by default); below 0: the "
                       "title's choice. ANY360_FSR_SHARPNESS overrides it");
+REXCVAR_DEFINE_INT32(any360_render_scale, 0, "GPU",
+                     "Any360: host pixels a guest pixel along each axis, for every title: 1 to 4; 0 for the title's choice");
+REXCVAR_DEFINE_INT32(any360_msaa_samples, 0, "GPU",
+                     "Any360: host MSAA for every title, in samples a host pixel: 1, 2, 4 or 8 (the most the GPU has up to "
+                     "it); 0 for the title's choice. The passes of a title's own 2x MSAA keep their two samples");
 REXCVAR_DEFINE_STRING(any360_guest_msaa_one_sample, "", "GPU",
                       "Any360: the title's own 2x MSAA drawn as one sample: faster on a small GPU, but the edges are no "
                       "longer smoothed; on, off, or empty for the title's choice (off unless it sets one). "
@@ -671,6 +685,7 @@ bool StartSystemFromSettings(const std::filesystem::path& game_data_root, const 
     }
     if (group == SysGroup::kThreads) {
       any360::sys::Threads().SetDefaultStackSize(uint32_t(std::max(0, REXCVAR_GET(any360_sys_default_stack_kb))) * 1024);
+      any360::sys::SetSectionLog([](const std::string& line) { REXLOG_WARN("Any360 system: {}", line); });
       any360::sys::Threads().SetIdleBackoff(REXCVAR_GET(any360_sys_idle_backoff));
       any360::sys::Threads().SetYieldPacing(REXCVAR_GET(any360_sys_yield_pacing));
       any360::sys::Threads().SetSpinPacing(REXCVAR_GET(any360_sys_spin_pacing),
@@ -804,6 +819,7 @@ bool StartSystemFromSettings(const std::filesystem::path& game_data_root, const 
 }
 
 void StopSystemFromSettings() {
+  xdk::ReportVerifyByAddress();
   if (!g_started_from_settings) return;
 #ifdef ANY360_REXGLUE_AUDIO
   StopAudio();
@@ -827,8 +843,14 @@ namespace any360::host::rexglue {
 bool FpsOverlay() { return REXCVAR_GET(any360_fps_overlay); }
 std::string UpscaleSetting() { return REXCVAR_GET(any360_upscale); }
 double FsrSharpnessSetting() { return REXCVAR_GET(any360_fsr_sharpness); }
+int32_t RenderScaleSetting() { return REXCVAR_GET(any360_render_scale); }
+
+int32_t MsaaSamplesSetting() { return REXCVAR_GET(any360_msaa_samples); }
+
 std::string GuestMsaaOneSampleSetting() { return REXCVAR_GET(any360_guest_msaa_one_sample); }
+bool SlowFramesSetting() { return REXCVAR_GET(any360_slow_frames); }
 int HitchTraceMs() { return REXCVAR_GET(any360_hitch_trace_ms); }
+int HitchTraceAfterSeconds() { return REXCVAR_GET(any360_hitch_trace_after); }
 std::string HitchTraceFolder() { return REXCVAR_GET(any360_hitch_trace_folder); }
 int ProfileSeconds() { return REXCVAR_GET(any360_profile_seconds); }
 int ProfileAfterSeconds() { return REXCVAR_GET(any360_profile_after); }

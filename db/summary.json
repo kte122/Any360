@@ -1,5 +1,5 @@
 {
- "date": "2026-12-24",
+ "date": "2026-12-25",
  "reference": {
   "sdk": "ReXGlue",
   "version": "0.10.0"
@@ -23,9 +23,9 @@
   },
   "codbo": {
    "imports": 281,
-   "imports_native": 254,
+   "imports_native": 255,
    "mvp_total": 259,
-   "mvp_native": 232,
+   "mvp_native": 233,
    "mnemonics": 322,
    "instructions": 1306463,
    "sdk": "0.8.0",
@@ -39,9 +39,9 @@
   },
   "crackdown": {
    "imports": 272,
-   "imports_native": 245,
+   "imports_native": 246,
    "mvp_total": 250,
-   "mvp_native": 223,
+   "mvp_native": 224,
    "mnemonics": 340,
    "instructions": 2667844,
    "sdk": "0.10.0",
@@ -87,9 +87,9 @@
   },
   "forza2": {
    "imports": 286,
-   "imports_native": 262,
+   "imports_native": 263,
    "mvp_total": 250,
-   "mvp_native": 226,
+   "mvp_native": 227,
    "mnemonics": 326,
    "instructions": 1951981,
    "sdk": "0.10.0",
@@ -135,9 +135,9 @@
   },
   "nfsmw": {
    "imports": 371,
-   "imports_native": 321,
+   "imports_native": 322,
    "mvp_total": 329,
-   "mvp_native": 279,
+   "mvp_native": 280,
    "mnemonics": 349,
    "instructions": 2041401,
    "sdk": "0.10.0",
@@ -151,9 +151,9 @@
   },
   "simpsons": {
    "imports": 338,
-   "imports_native": 313,
+   "imports_native": 314,
    "mvp_total": 298,
-   "mvp_native": 273,
+   "mvp_native": 274,
    "mnemonics": 337,
    "instructions": 2938197,
    "sdk": "0.8.0",
@@ -214,25 +214,29 @@
    "mvp_sites_native": 2113
   },
   "tdu": {
-   "imports": 299,
-   "imports_native": 276,
-   "mvp_total": 276,
-   "mvp_native": 253,
-   "mnemonics": 0,
-   "instructions": 0,
-   "sdk": "",
+   "imports": 348,
+   "imports_native": 299,
+   "mvp_total": 323,
+   "mvp_native": 274,
+   "mnemonics": 302,
+   "instructions": 1999820,
+   "sdk": "0.10.0",
    "unnamed_library_functions": 0,
-   "source": "https://github.com/testdriveupgrade/TDURecomp",
-   "description": "Test Drive Unlimited, TDURecomp (XenonRecomp fork; its own minimal kernel)"
+   "source": "",
+   "description": "",
+   "sites": 2314,
+   "sites_native": 2286,
+   "mvp_sites": 2280,
+   "mvp_sites_native": 2252
   }
  },
  "system_calls": {
   "total": 2947,
-  "used": 513,
+  "used": 508,
   "any360": {
-   "native": 872,
-   "stub": 4,
-   "todo": 2071
+   "native": 874,
+   "stub": 35,
+   "todo": 2038
   },
   "reference": {
    "implemented": 517,
@@ -248,7 +252,7 @@
  },
  "instructions": {
   "total": 1842,
-  "used": 399,
+  "used": 400,
   "any360": {
    "todo": 1842
   },
@@ -258,10 +262,10 @@
   }
  },
  "xdk": {
-  "total": 339,
+  "total": 359,
   "any360": {
-   "native": 247,
-   "todo": 42,
+   "native": 250,
+   "todo": 59,
    "title_code": 50
   },
   "unnamed_by_title": {

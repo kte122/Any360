@@ -1,20 +1,19 @@
 {
- "date": "2026-12-24",
+ "date": "2026-12-25",
  "reference": {
   "sdk": "ReXGlue",
   "version": "0.10.0"
  },
  "system_calls": {
   "total": 2947,
-  "used_by_titles": 513,
-  "native": 872,
+  "used_by_titles": 508,
+  "native": 874,
   "ported": 0,
-  "runnable": 896,
+  "runnable": 874,
   "by_state": {
-   "native": 872,
-   "stub": 2032,
-   "missing": 19,
-   "reference": 24
+   "native": 874,
+   "stub": 2063,
+   "missing": 10
   },
   "by_library": {
    "crt": 2,
@@ -25,7 +24,7 @@
  },
  "instructions": {
   "total": 1842,
-  "used_by_titles": 399,
+  "used_by_titles": 400,
   "native": 0,
   "reference": 497,
   "by_family": {
@@ -60,8 +59,8 @@
   }
  },
  "xdk": {
-  "total": 289,
-  "native": 247,
+  "total": 309,
+  "native": 250,
   "title_code": 50,
   "ported": 0,
   "unnamed_by_title": {
@@ -205,10 +204,10 @@
     },
     "CRT": {
      "total": 595,
-     "ported": 30,
+     "ported": 43,
      "100x": 0,
-     "limit": 11,
-     "waiting": 14,
+     "limit": 17,
+     "waiting": 1,
      "optional": ""
     },
     "XAPI": {
@@ -221,7 +220,7 @@
     },
     "audio (XAudio, XMA)": {
      "total": 484,
-     "ported": 13,
+     "ported": 14,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -273,7 +272,7 @@
      "total": 1091,
      "ported": 16,
      "100x": 0,
-     "limit": 5,
+     "limit": 6,
      "waiting": 6,
      "optional": "SIMPSONS_ANY360 (configured with SIMPSONS_ANY360_DIR)"
     },
@@ -313,17 +312,17 @@
    "tdu": {
     "D3D runtime": {
      "total": 1436,
-     "ported": 4,
-     "100x": 0,
-     "limit": 0,
-     "waiting": 23,
+     "ported": 58,
+     "100x": 1,
+     "limit": 26,
+     "waiting": 0,
      "optional": ""
     },
     "CRT": {
      "total": 762,
-     "ported": 23,
+     "ported": 24,
      "100x": 0,
-     "limit": 7,
+     "limit": 9,
      "waiting": 0,
      "optional": ""
     },
@@ -337,7 +336,7 @@
     },
     "audio (XAudio, XMA)": {
      "total": 1388,
-     "ported": 6,
+     "ported": 8,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -353,6 +352,14 @@
     },
     "libpng / zlib": {
      "total": 67,
+     "ported": 0,
+     "100x": 0,
+     "limit": 0,
+     "waiting": 0,
+     "optional": ""
+    },
+    "D3DX / XGraphics": {
+     "total": 45,
      "ported": 0,
      "100x": 0,
      "limit": 0,
@@ -379,10 +386,10 @@
     },
     "CRT": {
      "total": 359,
-     "ported": 9,
+     "ported": 21,
      "100x": 0,
-     "limit": 2,
-     "waiting": 10,
+     "limit": 9,
+     "waiting": 1,
      "optional": ""
     },
     "XAPI": {
@@ -394,8 +401,8 @@
      "optional": ""
     },
     "audio (XAudio, XMA)": {
-     "total": 668,
-     "ported": 0,
+     "total": 713,
+     "ported": 1,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -437,15 +444,15 @@
     },
     "CRT": {
      "total": 389,
-     "ported": 17,
+     "ported": 31,
      "100x": 0,
-     "limit": 3,
-     "waiting": 14,
+     "limit": 9,
+     "waiting": 2,
      "optional": ""
     },
     "XAPI": {
      "total": 195,
-     "ported": 0,
+     "ported": 2,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -481,16 +488,16 @@
      "total": 1231,
      "ported": 15,
      "100x": 0,
-     "limit": 2,
+     "limit": 3,
      "waiting": 0,
      "optional": ""
     },
     "CRT": {
      "total": 861,
-     "ported": 23,
+     "ported": 42,
      "100x": 0,
-     "limit": 8,
-     "waiting": 16,
+     "limit": 14,
+     "waiting": 0,
      "optional": ""
     },
     "D3DX / XGraphics": {
@@ -510,7 +517,7 @@
      "optional": ""
     },
     "audio (XAudio, XMA)": {
-     "total": 1768,
+     "total": 1831,
      "ported": 0,
      "100x": 0,
      "limit": 0,
@@ -553,10 +560,10 @@
     },
     "CRT": {
      "total": 371,
-     "ported": 8,
+     "ported": 19,
      "100x": 0,
-     "limit": 3,
-     "waiting": 11,
+     "limit": 7,
+     "waiting": 0,
      "optional": ""
     },
     "XAPI": {
@@ -569,7 +576,7 @@
     },
     "audio (XAudio, XMA)": {
      "total": 479,
-     "ported": 2,
+     "ported": 5,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -595,7 +602,7 @@
    "burnoutparadise": {
     "D3D runtime": {
      "total": 1042,
-     "ported": 27,
+     "ported": 21,
      "100x": 0,
      "limit": 3,
      "waiting": 1,
@@ -611,10 +618,10 @@
     },
     "CRT": {
      "total": 924,
-     "ported": 27,
+     "ported": 48,
      "100x": 0,
-     "limit": 6,
-     "waiting": 22,
+     "limit": 15,
+     "waiting": 4,
      "optional": ""
     },
     "XAPI": {
@@ -669,10 +676,10 @@
     },
     "CRT": {
      "total": 568,
-     "ported": 14,
+     "ported": 26,
      "100x": 0,
-     "limit": 4,
-     "waiting": 8,
+     "limit": 5,
+     "waiting": 1,
      "optional": ""
     },
     "XAPI": {
@@ -727,22 +734,22 @@
     },
     "CRT": {
      "total": 516,
-     "ported": 7,
+     "ported": 18,
      "100x": 0,
-     "limit": 4,
-     "waiting": 11,
+     "limit": 8,
+     "waiting": 0,
      "optional": ""
     },
     "XAPI": {
      "total": 410,
-     "ported": 3,
+     "ported": 5,
      "100x": 0,
-     "limit": 0,
-     "waiting": 2,
+     "limit": 2,
+     "waiting": 0,
      "optional": ""
     },
     "audio (XAudio, XMA)": {
-     "total": 950,
+     "total": 972,
      "ported": 0,
      "100x": 0,
      "limit": 0,
@@ -785,18 +792,18 @@
     },
     "CRT": {
      "total": 564,
-     "ported": 22,
+     "ported": 33,
      "100x": 0,
-     "limit": 5,
-     "waiting": 10,
+     "limit": 10,
+     "waiting": 2,
      "optional": ""
     },
     "XAPI": {
      "total": 225,
-     "ported": 5,
+     "ported": 7,
      "100x": 0,
-     "limit": 0,
-     "waiting": 2,
+     "limit": 2,
+     "waiting": 0,
      "optional": ""
     },
     "audio (XAudio, XMA)": {
@@ -827,9 +834,9 @@
    "gta4": {
     "D3D runtime": {
      "total": 531,
-     "ported": 1,
+     "ported": 94,
      "100x": 0,
-     "limit": 0,
+     "limit": 3,
      "waiting": 0,
      "optional": ""
     },
@@ -843,23 +850,23 @@
     },
     "CRT": {
      "total": 256,
-     "ported": 7,
+     "ported": 20,
      "100x": 0,
-     "limit": 3,
-     "waiting": 4,
+     "limit": 7,
+     "waiting": 0,
      "optional": ""
     },
     "XAPI": {
      "total": 295,
-     "ported": 0,
+     "ported": 3,
      "100x": 0,
-     "limit": 0,
+     "limit": 1,
      "waiting": 0,
      "optional": ""
     },
     "audio (XAudio, XMA)": {
      "total": 459,
-     "ported": 0,
+     "ported": 2,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -893,7 +900,7 @@
     },
     "D3DX / XGraphics": {
      "total": 1841,
-     "ported": 1,
+     "ported": 0,
      "100x": 0,
      "limit": 0,
      "waiting": 0,
@@ -901,17 +908,17 @@
     },
     "CRT": {
      "total": 700,
-     "ported": 29,
+     "ported": 15,
      "100x": 0,
-     "limit": 2,
-     "waiting": 18,
+     "limit": 9,
+     "waiting": 0,
      "optional": ""
     },
     "XAPI": {
      "total": 313,
-     "ported": 3,
+     "ported": 2,
      "100x": 0,
-     "limit": 1,
+     "limit": 0,
      "waiting": 0,
      "optional": ""
     },
@@ -951,10 +958,10 @@
     },
     "CRT": {
      "total": 513,
-     "ported": 24,
+     "ported": 34,
      "100x": 0,
-     "limit": 4,
-     "waiting": 11,
+     "limit": 8,
+     "waiting": 3,
      "optional": ""
     },
     "XAPI": {
@@ -980,15 +987,23 @@
      "limit": 0,
      "waiting": 0,
      "optional": ""
+    },
+    "Xbox Live and voice (XOnline, XHV)": {
+     "total": 11,
+     "ported": 0,
+     "100x": 0,
+     "limit": 0,
+     "waiting": 0,
+     "optional": ""
     }
    }
   },
   "all": {
-   "total": 80564,
-   "ported": 843,
-   "100x": 3,
-   "limit": 269,
-   "waiting": 204
+   "total": 80750,
+   "ported": 1134,
+   "100x": 4,
+   "limit": 369,
+   "waiting": 42
   }
  },
  "titles": {
@@ -1010,9 +1025,9 @@
   },
   "codbo": {
    "imports": 281,
-   "imports_native": 254,
+   "imports_native": 255,
    "mvp_total": 259,
-   "mvp_native": 232,
+   "mvp_native": 233,
    "mnemonics": 322,
    "instructions": 1306463,
    "sdk": "0.8.0",
@@ -1026,9 +1041,9 @@
   },
   "crackdown": {
    "imports": 272,
-   "imports_native": 245,
+   "imports_native": 246,
    "mvp_total": 250,
-   "mvp_native": 223,
+   "mvp_native": 224,
    "mnemonics": 340,
    "instructions": 2667844,
    "sdk": "0.10.0",
@@ -1074,9 +1089,9 @@
   },
   "forza2": {
    "imports": 286,
-   "imports_native": 262,
+   "imports_native": 263,
    "mvp_total": 250,
-   "mvp_native": 226,
+   "mvp_native": 227,
    "mnemonics": 326,
    "instructions": 1951981,
    "sdk": "0.10.0",
@@ -1122,9 +1137,9 @@
   },
   "nfsmw": {
    "imports": 371,
-   "imports_native": 321,
+   "imports_native": 322,
    "mvp_total": 329,
-   "mvp_native": 279,
+   "mvp_native": 280,
    "mnemonics": 349,
    "instructions": 2041401,
    "sdk": "0.10.0",
@@ -1138,9 +1153,9 @@
   },
   "simpsons": {
    "imports": 338,
-   "imports_native": 313,
+   "imports_native": 314,
    "mvp_total": 298,
-   "mvp_native": 273,
+   "mvp_native": 274,
    "mnemonics": 337,
    "instructions": 2938197,
    "sdk": "0.8.0",
@@ -1201,16 +1216,20 @@
    "mvp_sites_native": 2113
   },
   "tdu": {
-   "imports": 299,
-   "imports_native": 276,
-   "mvp_total": 276,
-   "mvp_native": 253,
-   "mnemonics": 0,
-   "instructions": 0,
-   "sdk": "",
+   "imports": 348,
+   "imports_native": 299,
+   "mvp_total": 323,
+   "mvp_native": 274,
+   "mnemonics": 302,
+   "instructions": 1999820,
+   "sdk": "0.10.0",
    "unnamed_library_functions": 0,
-   "source": "https://github.com/testdriveupgrade/TDURecomp",
-   "description": "Test Drive Unlimited, TDURecomp (XenonRecomp fork; its own minimal kernel)"
+   "source": "",
+   "description": "",
+   "sites": 2314,
+   "sites_native": 2286,
+   "mvp_sites": 2280,
+   "mvp_sites_native": 2252
   }
  },
  "toolkit": {

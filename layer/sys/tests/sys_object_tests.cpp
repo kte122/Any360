@@ -42,6 +42,7 @@ extern "C" __declspec(dllimport) int __stdcall CloseHandle(void* handle);
 #include "any360/sys/rtl.h"
 #include "any360/sys/variables.h"
 #include "any360/sys/xam.h"
+#include "any360/sys/xam_messages.h"
 #include "any360/sys/win32.h"
 
 #include <algorithm>
@@ -682,6 +683,31 @@ void Timers() {
   CHECK(Objects().WaitForHandle(g, hs, kMainThread, &half_second) == 0 && g.Load32(sync + 4) == 0 && g.Load8(sync + 3) == 1);
   CHECK(Objects().WaitForHandle(g, hs, kMainThread, &half_second) == 0);
   CHECK(Objects().NtCancelTimer(g, hs, 0) == 0);
+  // A periodic timer seen late keeps its due times: a whole number of periods after the first, the next one to come.
+  // Set with a due time already past, its periods start at the call.
+  {
+    constexpr uint64_t kPeriod = 16 * 10'000;
+    CHECK(NextTimerDue(1000, 160, 1000) == 1160 && NextTimerDue(1000, 160, 1159) == 1160 && NextTimerDue(1000, 160, 1160) == 1320);
+    uint64_t due = 1'000'000, seen = 0;
+    for (uint32_t i = 0; i < 1000; ++i) {
+      seen = due + 5'000 + i * 7919 % 15'000;  // 0.5 to 2 ms late
+      due = NextTimerDue(due, kPeriod, seen);
+    }
+    CHECK(due == 1'000'000 + 1000 * kPeriod);
+    CHECK(Objects().NtSetTimerEx(g, hs, out + 8, 0, 0, 0, 16, 0) == 0);
+    for (const uint64_t late : {uint64_t(20'000), kPeriod * 7 / 2}) {
+      const uint64_t first = SystemTime() - late;
+      g.Store64(sync + kTimerDueTime, first);
+      Objects().Poll(g);
+      const uint64_t now = SystemTime(), next = g.Load64(sync + kTimerDueTime);
+      CHECK(g.Load32(sync + 4) == 1 && (next - first) % kPeriod == 0 && next > first + late && next <= now + kPeriod);
+      CHECK(Objects().WaitForHandle(g, hs, kMainThread, &zero) == 0);
+    }
+    CHECK(Objects().NtCancelTimer(g, hs, 0) == 0);
+    const uint64_t before = SystemTime();
+    CHECK(Objects().SetTimer(g, sync, 0, 16) == 0 && g.Load64(sync + kTimerDueTime) >= before);
+    CHECK(Objects().CancelTimer(g, sync) == 1);
+  }
   // An absolute due time in the past is due at once; KeInitializeTimerEx on a guest structure.
   const uint32_t kt = kScratch;
   Objects().InitializeTimer(g, kt, 0, 2);
@@ -1358,23 +1384,31 @@ void SpinPacerTests() {
     CHECK(run.late == 0 && slept > 0.75 && pacer.predicting());
   }
   // Now and then a sleep overshoots by 3 ms (a busy host): the frame it lands in may be late, the margin grows, and
-  // the frames after are not late with the usual overshoot.
+  // the frames after are not late with the usual overshoot. Over 20 draws; the cases after go on from the first one's.
   {
-    Pacer pacer;
-    auto t = start, deadline = start;
     Run run;
-    uint32_t spikes = 0;
-    limiter(pacer, t, deadline, 400, microseconds(16129), [&](uint32_t) { return microseconds(10000 + random(2000)); },
-            [&] {
-              if (random(200) == 0) return ++spikes, microseconds(3000);
-              return microseconds(random(300));
-            },
-            20, run);
+    uint32_t spikes = 0, next_seed = 0;
+    uint64_t unsafe_ends = 0;
+    nanoseconds margin{0};
+    for (int draw = 0; draw < 20; ++draw) {
+      Pacer pacer;
+      auto t = start, deadline = start;
+      limiter(pacer, t, deadline, 400, microseconds(16129), [&](uint32_t) { return microseconds(10000 + random(2000)); },
+              [&] {
+                if (random(200) == 0) return ++spikes, microseconds(3000);
+                return microseconds(random(300));
+              },
+              20, run);
+      unsafe_ends += pacer.stats().unsafe_ends;
+      margin = std::max(margin, nanoseconds(pacer.margin()));
+      if (draw == 0) next_seed = seed;
+    }
+    seed = next_seed;
     std::printf("sys_object_tests: spin pacer with 3 ms overshoots: %u spikes, %u of %u frames late (worst %.3f ms), "
                 "%.0f%% slept, margin %.2f ms\n",
                 spikes, run.late, run.frames, run.worst_late.count() / 1e6, 100 * run.slept_ns / run.waited_ns,
-                pacer.margin().count() / 1e6);
-    CHECK(spikes > 0 && run.late <= spikes && run.worst_late <= microseconds(3000) && pacer.stats().unsafe_ends <= spikes &&
+                margin.count() / 1e6);
+    CHECK(spikes > 0 && run.late <= spikes && run.worst_late <= microseconds(3000) && unsafe_ends <= spikes &&
           run.slept_ns / run.waited_ns > 0.5);
   }
   // A job system's yields: bursts of zero delays at random times (no cadence): never a sleep.
@@ -1525,6 +1559,133 @@ void SpinPacerTests() {
       CHECK(pacer.stats().idle_sleeps == 0 && slept_ns == 0 && worst <= yield_cost);
     }
   }
+  // The host interrupts a wait for 60-160 us within 200 us of its deadline, in a limiter that spins all of its wait (one
+  // frame in 7) and in one that only yields in its last 100 us (one in 20): no sleep is predicted over a deadline (a late frame is late by an idle
+  // back-off slice at most).
+  for (const bool short_wait : {false, true}) {
+    Pacer pacer(true);
+    auto t = start, deadline = start;
+    uint32_t late = 0, interrupted = 0;
+    nanoseconds worst{0};
+    double waited_ns = 0, slept_ns = 0;
+    for (uint32_t f = 0; f < 900; ++f) {
+      deadline += nanoseconds(33333333);
+      t = std::max(t, short_wait ? deadline - microseconds(100) : t + microseconds(10000 + random(2000)));
+      const auto wait_start = t;
+      const auto interrupt = deadline - microseconds(20 + random(short_wait ? 70 : 180));
+      bool pending = short_wait ? f % 20 == 19 : f % 7 == 3;
+      while (t < deadline) {
+        if (pending && t >= interrupt) t += microseconds(60 + random(100)), pending = false, ++interrupted;
+        const nanoseconds d = pacer.Delay(t);
+        const auto before = t;
+        t += d > nanoseconds::zero() ? d + microseconds(random(300)) : yield_cost;
+        if (d > nanoseconds::zero()) slept_ns += double((t - before).count());
+        pacer.Returned(t);
+      }
+      waited_ns += double((t - wait_start).count());
+      const nanoseconds over = t - std::max(deadline, wait_start);
+      if (over > microseconds(161)) ++late;
+      worst = std::max(worst, over);
+    }
+    std::printf("sys_object_tests: spin pacer, waits interrupted before their deadline (%s): %u interrupted, %u of 900 "
+                "frames late (worst %.3f ms), %.0f%% of the wait slept, %llu unsafe ends\n",
+                short_wait ? "last 100 us only" : "whole wait", interrupted, late, worst.count() / 1e6,
+                100 * slept_ns / waited_ns, (unsigned long long)pacer.stats().unsafe_ends);
+    CHECK(interrupted > 40 && late < 10 && worst < milliseconds(1) && pacer.stats().unsafe_ends == 0);
+    CHECK(short_wait ? pacer.stats().sleeps == 0 : slept_ns / waited_ns > 0.85);
+  }
+  // One frame limiter (place 1) with, now and then, a deadline 0.6 to 2 ms later than the cadence and the wait
+  // interrupted just before the usual one, or another wait (place 2, or place 1 too) in the middle of the work: neither
+  // wait is slept past its end by more than one step of the host's timer. Steady, at least 85% of the wait is still slept.
+  struct Case {
+    const char* name;
+    uint32_t period_us, work_percent, moved_every, other_every, other_us, other_place;
+    double least_slept;
+  };
+  for (const Case& c : {Case{"steady", 33333, 40, 0, 0, 0, 0, 0.90}, Case{"steady", 16667, 40, 0, 0, 0, 0, 0.85},
+                        Case{"little work", 33333, 1, 0, 0, 0, 0, 0.85}, Case{"deadline moved", 33333, 40, 30, 0, 0, 0, 0.5},
+                        Case{"deadline moved", 16667, 40, 30, 0, 0, 0, 0.4},
+                        Case{"deadline moved, little work", 33333, 1, 30, 0, 0, 0, 0.4},
+                        Case{"another wait", 33333, 40, 0, 20, 5, 2, 0.90}, Case{"another wait", 16667, 40, 0, 1, 400, 2, 0.85},
+                        Case{"another wait, same place", 33333, 40, 0, 20, 5, 1, 0.4}}) {
+    SpinPacers pacers(true);
+    auto t = start, deadline = start;
+    uint32_t late = 0, others = 0;
+    nanoseconds worst{0}, worst_other{0};
+    double waited_ns = 0, slept_ns = 0;
+    const auto zero_delay = [&](uint32_t place) {
+      const nanoseconds d = pacers.Delay(t, place);
+      const auto before = t;
+      t += d > nanoseconds::zero() ? d + windows_sleep(d) : yield_cost;
+      pacers.Returned(t);
+      return d > nanoseconds::zero() ? double((t - before).count()) : 0.0;
+    };
+    for (uint32_t f = 0; f < 2000; ++f) {
+      const uint32_t work_us = c.period_us * c.work_percent / 100;
+      const nanoseconds work = microseconds(work_us - work_us / 10 + random(work_us / 5 + 1));
+      if (c.other_every && f % c.other_every == c.other_every - 1) {
+        t += work / 2;
+        const auto end = t + microseconds(c.other_us);
+        while (t < end) zero_delay(c.other_place);
+        worst_other = std::max(worst_other, nanoseconds(t - end));
+        ++others;
+        t += work / 2;
+      } else {
+        t += work;
+      }
+      deadline += microseconds(c.period_us);
+      const auto wait_start = t, interrupt = deadline - microseconds(20 + random(180));
+      bool pending = c.moved_every && f % c.moved_every == c.moved_every - 1;
+      if (pending) deadline += microseconds(600 + random(1400));
+      while (t < deadline) {
+        if (pending && t >= interrupt) t += microseconds(60 + random(100)), pending = false;
+        slept_ns += zero_delay(1);
+      }
+      waited_ns += double((t - wait_start).count());
+      const nanoseconds over = t - std::max(deadline, wait_start);
+      late += over > microseconds(513);
+      worst = std::max(worst, over);
+    }
+    std::printf("sys_object_tests: spin pacers, %s, %u us period: %u of 2000 frames late (worst %.3f ms), %u other waits "
+                "(worst %.3f ms late), %.0f%% of the wait slept\n",
+                c.name, c.period_us, late, worst.count() / 1e6, others, worst_other.count() / 1e6, 100 * slept_ns / waited_ns);
+    CHECK(late == 0 && worst_other <= yield_cost && slept_ns / waited_ns > c.least_slept);
+  }
+  // More places than pacers: the oldest is dropped, its counts kept.
+  {
+    SpinPacers pacers(true);
+    auto t = start;
+    for (uint32_t place = 0; place < 3 * SpinPacers::kPlaces; ++place) pacers.Delay(t, place), t += yield_cost, pacers.Returned(t);
+    CHECK(pacers.places() == SpinPacers::kPlaces && pacers.stats().calls == 3 * SpinPacers::kPlaces);
+    CHECK(!pacers.at(0) && pacers.at(3 * SpinPacers::kPlaces - 1));
+  }
+}
+
+// The place a system call comes from: its return address and the two above it on the thread's stack.
+void WaitingPlaceTests() {
+  Fresh();
+  const uint32_t pcr = kScratch + 0x100, limit = kScratch + 0x1000, base = kScratch + 0x2000;
+  g.Store32(pcr + 0x70, base);
+  g.Store32(pcr + 0x74, limit);
+  const uint32_t frame = limit + 0x100, caller = frame + 0x70, above = caller + 0x80;
+  g.Store32(frame, caller);
+  g.Store32(caller, above);
+  g.Store32(above, 0);
+  g.Store32(caller - 8, 0x82001000);
+  g.Store32(above - 8, 0x82002000);
+  const auto place = [&](uint32_t sp, uint32_t lr) { return Scheduler::WaitingPlace(g, pcr, sp, lr); };
+  const uint32_t whole = place(frame, 0x82003000);
+  CHECK(whole == place(frame, 0x82003000) && whole != place(frame, 0x82003004));
+  g.Store32(caller - 8, 0x82001004);
+  CHECK(place(frame, 0x82003000) != whole);
+  g.Store32(caller - 8, 0x82001000);
+  g.Store32(above - 8, 0x82002004);
+  CHECK(place(frame, 0x82003000) != whole);
+  for (const uint32_t bad : {0u, frame, frame - 4, frame + 4, base, base + 0x100, 0xFFFFFFFCu}) {
+    g.Store32(frame, bad);
+    CHECK(place(frame, 0x82003000) == 0x82003000);
+  }
+  for (const uint32_t sp : {0u, limit - 4, frame + 1, base, base + 4, 0xFFFFFFFCu}) CHECK(place(sp, 0x82003000) == 0x82003000);
 }
 
 void RwLockTests() {
@@ -2703,6 +2864,191 @@ void RecordStop(const char* reason, uint32_t code) {
   g_stop_code = code;
 }
 
+// XAM messages (xam_messages.h): every id the known titles send with a direct caller, its answer, the bytes it writes
+// (outputs prefilled with a pattern), the overlapped completion and the thread's last error.
+void XamMessageTests() {
+  Fresh();
+  XamState().Reset();
+  std::vector<std::string> lines;
+  xmsg::SetLog([&](const std::string& line) { lines.push_back(line); });
+  const uint32_t out = kScratch + 0x200, ov = kScratch + 0x300, buf = kScratch + 0x400, kthread = kScratch + 0xA00;
+  auto pattern = [&] { std::memset(g.host(buf), 0xEE, 0x40); };
+  auto untouched = [&](uint32_t from) {
+    for (uint32_t i = from; i < 0x40; ++i)
+      if (g.Load8(buf + i) != 0xEE) return false;
+    return true;
+  };
+  enum Expect { kAccepted, kWritesOne, kConnectionInvalid, kFailed, kNoSuchApp };
+  struct Sent {
+    uint32_t app, id;
+    Expect expect;
+    int titles;  // how many of the 14 known titles call it directly
+  };
+  constexpr Sent kSent[] = {
+      {0xF4, 0x50001F, kNoSuchApp, 1},
+      {0xFA, 0x70002, kAccepted, 3},
+      {0xFA, 0x70003, kAccepted, 3},
+      {0xFA, 0x70004, kAccepted, 4},
+      {0xFA, 0x70005, kAccepted, 3},
+      {0xFA, 0x70006, kAccepted, 3},
+      {0xFA, 0x70007, kAccepted, 3},
+      {0xFA, 0x70008, kAccepted, 3},
+      {0xFA, 0x70009, kAccepted, 5},
+      {0xFA, 0x7000B, kAccepted, 4},
+      {0xFA, 0x7000C, kAccepted, 4},
+      {0xFA, 0x7000D, kAccepted, 3},
+      {0xFA, 0x7000E, kAccepted, 3},
+      {0xFA, 0x70013, kAccepted, 3},
+      {0xFA, 0x7001A, kAccepted, 14},
+      {0xFA, 0x7001B, kAccepted, 14},
+      {0xFA, 0x70025, kFailed, 4},
+      {0xFA, 0x70029, kAccepted, 3},
+      {0xFA, 0x7002E, kAccepted, 3},
+      {0xFA, 0x7003B, kFailed, 4},
+      {0xFA, 0x7003D, kAccepted, 3},
+      {0xFA, 0x70056, kFailed, 2},
+      {0xFA, 0x70068, kFailed, 1},
+      {0xFB, 0xB0006, kAccepted, 14},
+      {0xFB, 0xB0007, kAccepted, 13},
+      {0xFB, 0xB0008, kAccepted, 14},
+      {0xFB, 0xB0010, kAccepted, 13},
+      {0xFB, 0xB0011, kAccepted, 13},
+      {0xFB, 0xB0012, kAccepted, 13},
+      {0xFB, 0xB0013, kAccepted, 13},
+      {0xFB, 0xB0014, kAccepted, 12},
+      {0xFB, 0xB0015, kAccepted, 12},
+      {0xFB, 0xB0016, kAccepted, 8},
+      {0xFB, 0xB0018, kAccepted, 11},
+      {0xFB, 0xB0019, kAccepted, 3},
+      {0xFB, 0xB001A, kAccepted, 11},
+      {0xFB, 0xB001B, kAccepted, 10},
+      {0xFB, 0xB001C, kAccepted, 8},
+      {0xFB, 0xB001D, kAccepted, 2},
+      {0xFB, 0xB001E, kAccepted, 6},
+      {0xFB, 0xB001F, kAccepted, 2},
+      {0xFB, 0xB0020, kAccepted, 6},
+      {0xFB, 0xB0021, kAccepted, 10},
+      {0xFB, 0xB0025, kAccepted, 11},
+      {0xFB, 0xB0026, kAccepted, 9},
+      {0xFB, 0xB003D, kAccepted, 1},
+      {0xFC, 0x58004, kWritesOne, 13},
+      {0xFC, 0x58006, kWritesOne, 10},
+      {0xFC, 0x58007, kConnectionInvalid, 8},
+      {0xFC, 0x58009, kFailed, 4},
+      {0xFC, 0x5800C, kFailed, 1},
+      {0xFC, 0x5800D, kFailed, 1},
+      {0xFC, 0x5800E, kFailed, 13},
+      {0xFC, 0x58014, kFailed, 2},
+      {0xFC, 0x58015, kFailed, 2},
+      {0xFC, 0x58016, kFailed, 2},
+      {0xFC, 0x58017, kFailed, 4},
+      {0xFC, 0x58019, kFailed, 6},
+      {0xFC, 0x5801C, kFailed, 2},
+      {0xFC, 0x5801D, kFailed, 2},
+      {0xFC, 0x5801E, kFailed, 5},
+      {0xFC, 0x5801F, kFailed, 2},
+      {0xFC, 0x58020, kFailed, 13},
+      {0xFC, 0x58023, kFailed, 13},
+      {0xFC, 0x58024, kFailed, 2},
+      {0xFC, 0x58025, kFailed, 2},
+      {0xFC, 0x5802A, kFailed, 2},
+      {0xFC, 0x5802B, kFailed, 2},
+      {0xFC, 0x5802C, kFailed, 2},
+      {0xFC, 0x5802D, kFailed, 2},
+      {0xFC, 0x5802E, kFailed, 2},
+      {0xFC, 0x58030, kFailed, 2},
+      {0xFC, 0x58031, kFailed, 2},
+      {0xFC, 0x58032, kFailed, 4},
+      {0xFC, 0x58035, kFailed, 6},
+      {0xFC, 0x58037, kAccepted, 4},
+      {0xFC, 0x58038, kFailed, 2},
+      {0xFC, 0x58044, kFailed, 3},
+      {0xFC, 0x58046, kAccepted, 2},
+      {0xFE, 0x2000B, kFailed, 3},
+      {0xFE, 0x2000D, kFailed, 3},
+      {0xFE, 0x21012, kAccepted, 1},
+      {0xFE, 0x22005, kAccepted, 1},
+  };
+  for (const Sent& s : kSent) {
+    const uint32_t want = s.expect == kConnectionInvalid ? xmsg::kHrConnectionInvalid
+                          : s.expect == kFailed          ? xmsg::kHrFail
+                          : s.expect == kNoSuchApp       ? xmsg::kHrNotFound
+                                                         : xmsg::kHrSuccess;
+    pattern();
+    const uint32_t r = XamState().MsgInProcessCall(g, s.app, s.id, buf, 0);
+    const bool one = s.expect == kWritesOne;
+    if (r != want || (one && g.Load32(buf) != 1) || !untouched(one ? 4 : 0))
+      std::printf("message %02X %05X (%d titles): 0x%08X\n", s.app, s.id, s.titles, r);
+    CHECK(r == want && (!one || g.Load32(buf) == 1) && untouched(one ? 4 : 0));
+    pattern();
+    CHECK(XamState().MsgSystemProcessCall(g, s.app, s.id, buf, 0) == want && untouched(one ? 4 : 0));
+    pattern();
+    const uint32_t started = XamState().MsgStartIORequest(g, s.app, s.id, 0, buf, 0);
+    CHECK(started == (s.expect == kNoSuchApp ? xmsg::kHrInvalidArg : want) && untouched(one ? 4 : 0));
+  }
+  // The rows: each table sorted, each row found, names given.
+  for (uint32_t app : {xmsg::kAppXmp, xmsg::kAppXgi, xmsg::kAppLiveBase, xmsg::kAppXam}) {
+    uint32_t count = 0;
+    const xmsg::Message* rows = xmsg::Rows(app, &count);
+    CHECK(rows && count > 0 && xmsg::KnownApp(app));
+    for (uint32_t i = 0; i < count; ++i) {
+      CHECK(xmsg::Find(app, rows[i].id) == rows + i && rows[i].name && rows[i].handler);
+      if (i) CHECK(rows[i - 1].id < rows[i].id);
+    }
+  }
+  CHECK(!xmsg::KnownApp(0xF4) && !xmsg::Find(0xF4, 0x50001F) && !xmsg::Find(0xFC, 0x5800E));
+  // A null buffer: nothing written, the same answer.
+  CHECK(XamState().MsgInProcessCall(g, 0xFC, 0x58006, 0, 0) == 0 && XamState().MsgInProcessCall(g, 0xFC, 0x58004, 0, 0) == 0);
+  // One log line an unknown app and id, whatever the call and however often.
+  lines.clear();
+  xmsg::SetLog([&](const std::string& line) { lines.push_back(line); });
+  for (int i = 0; i < 3; ++i) {
+    XamState().MsgInProcessCall(g, 0xFC, 0x5800E, buf, 0);
+    XamState().MsgStartIORequest(g, 0xFC, 0x5800E, 0, buf, 0);
+    XamState().MsgInProcessCall(g, 0xF4, 0x50001F, buf, 0);
+  }
+  XamState().MsgInProcessCall(g, 0xFC, 0x58009, buf, 0);
+  XamState().MsgInProcessCall(g, 0xFB, 0x5800E, buf, 0);
+  CHECK(lines.size() == 4);
+  CHECK(lines.size() == 4 && lines[0] == "xam: message 0x0005800E to app 0xFC: not known, E_FAIL as the reference" &&
+        lines[1] == "xam: message 0x0050001F to app 0xF4: no such app, E_NOTFOUND as the reference");
+  XamState().MsgInProcessCall(g, 0xFC, 0x58006, buf, 0);  // a known id logs nothing
+  CHECK(lines.size() == 4);
+  // Overlapped: completes at once, its event set, the call pending; failure: length 0xFFFFFFFF.
+  CHECK(Objects().CreateEvent(g, out, 0, 0, 0) == 0);
+  const uint32_t event = g.Load32(out);
+  const int64_t zero = 0;
+  struct Async {
+    uint32_t app, id, result, length;
+  };
+  for (const Async& a : {Async{0xFB, 0xB0010, 0, 0}, Async{0xFC, 0x58006, 0, 0}, Async{0xFC, 0x58020, xmsg::kHrFail, 0xFFFFFFFF},
+                         Async{0xFC, 0x58007, xmsg::kHrConnectionInvalid, 0xFFFFFFFF}, Async{0xFC, 0x5801E, xmsg::kHrFail, 0xFFFFFFFF},
+                         Async{0xF4, 0x50001F, xmsg::kHrInvalidArg, 0xFFFFFFFF}}) {
+    std::memset(g.host(ov), 0xEE, 0x1C);
+    g.Store32(ov + 0x0C, event);
+    CHECK(Objects().NtClearEvent(g, event) == 0);
+    g.Store32(kthread + kKThreadLastError, 0x1234);
+    pattern();
+    CHECK(XamState().MsgStartIORequest(g, a.app, a.id, ov, buf, 4, kthread) == kErrorIoPending);
+    CHECK(g.Load32(ov) == a.result && g.Load32(ov + 4) == a.length && g.Load32(ov + 0x18) == a.result);
+    CHECK(g.Load32(ov + 0x08) == 0xEEEEEEEE && g.Load32(ov + 0x0C) == event && g.Load32(ov + 0x10) == 0xEEEEEEEE &&
+          g.Load32(ov + 0x14) == 0xEEEEEEEE);
+    CHECK(Objects().WaitForHandle(g, event, kMainThread, &zero) == 0);
+    CHECK(Win32LastError(g, kthread) == 0);
+    CHECK(a.id == 0x58006 ? g.Load32(buf) == 1 && untouched(4) : untouched(0));
+  }
+  // Without an overlapped structure: the answer itself; the last error cleared on success, ERROR_NOT_FOUND for an
+  // unknown app, kept on a failure.
+  g.Store32(kthread + kKThreadLastError, 0x1234);
+  CHECK(XamState().MsgStartIORequest(g, 0xFB, 0xB0014, 0, buf, 16, kthread) == 0 && Win32LastError(g, kthread) == 0);
+  g.Store32(kthread + kKThreadLastError, 0x1234);
+  CHECK(XamState().MsgStartIORequest(g, 0xFC, 0x58020, 0, buf, 16, kthread) == xmsg::kHrFail && Win32LastError(g, kthread) == 0x1234);
+  CHECK(XamState().MsgStartIORequest(g, 0xF4, 0x50001F, 0, buf, 16, kthread) == xmsg::kHrInvalidArg && Win32LastError(g, kthread) == kErrorNotFound);
+  CHECK(XamState().MsgStartIORequest(g, 0xFC, 0x58006, 0, buf, 16, 0) == 0);  // no thread: nothing stored
+  CHECK(Objects().Close(event) == 0);
+  xmsg::SetLog(nullptr);
+}
+
 void XamTests() {
   Fresh();
   namespace fs = std::filesystem;
@@ -2715,11 +3061,11 @@ void XamTests() {
   XamState().title().content_root = content;
   const uint32_t out = kScratch + 0x200, ov = kScratch + 0x300, buf = kScratch + 0x400, str = kScratch + 0x800;
   // Messages complete at once; through an overlapped structure, its event is set and the call is pending.
-  CHECK(XamState().MsgStartIORequest(g, 0xFB, 0x58003, 0, buf, 16) == 0);
+  CHECK(XamState().MsgStartIORequest(g, 0xFB, 0xB0014, 0, buf, 16) == 0);
   CHECK(Objects().CreateEvent(g, out, 0, 0, 0) == 0);
   std::memset(g.host(ov), 0xEE, 0x1C);
   g.Store32(ov + 0x0C, g.Load32(out));
-  CHECK(XamState().MsgStartIORequest(g, 0xFB, 0x58003, ov, buf, 16) == kErrorIoPending && g.Load32(ov) == 0 && g.Load32(ov + 4) == 0);
+  CHECK(XamState().MsgStartIORequest(g, 0xFB, 0xB0014, ov, buf, 16) == kErrorIoPending && g.Load32(ov) == 0 && g.Load32(ov + 4) == 0);
   const int64_t zero = 0;
   CHECK(Objects().WaitForHandle(g, g.Load32(out), kMainThread, &zero) == 0);
   // Notifications: a new system listener hears the sign-in first; filters; the guide when the sign-in UI is shown.
@@ -3902,7 +4248,7 @@ void SimpsonsTests() {
   CHECK(XamState().XNetGetOpt(gm, 1, buf + 0x100, out) == 0 && gm.Load8(buf + 0x100) == 13 && gm.Load8(buf + 0x102) == 7);
   CHECK(XamState().XNetGetOpt(gm, 5, buf + 0x100, out) == 10022);
   CHECK(XamState().LogonGetMachineId(gm, out) == 0 && gm.Load64(out) == XamState().title().machine_id);
-  CHECK(XamState().MsgSystemProcessCall(0xFE, 0x1234, buf, 4) == 0);
+  CHECK(XamState().MsgSystemProcessCall(gm, 0xFE, 0x1234, buf, 4) == xmsg::kHrFail);
   // Devices content can be stored on: the hard drive, by enumerator and by name.
   CHECK(XamState().ContentCreateDeviceEnumerator(gm, 4, out, out + 4) == 0 && gm.Load32(out) == 80 * 4);
   CHECK(XamState().Enumerate(gm, gm.Load32(out + 4), 0, buf, 80 * 4, out + 8, 0) == 0 && gm.Load32(out + 8) == 1 && gm.Load32(buf) == 1 &&
@@ -6349,6 +6695,7 @@ int main(int argc, char** argv) {
   GraphicsAudioTests();
   SonicTests();
   XamTests();
+  XamMessageTests();
   FileTests();
   KernelOddsTests();
   CompletionPortTests();
@@ -6363,6 +6710,7 @@ int main(int argc, char** argv) {
   StackTests();
   TlsTests();
   SpinPacerTests();
+  WaitingPlaceTests();
   ReclaimTests();
   RwLockTests();
   Timers();

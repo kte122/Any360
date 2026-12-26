@@ -17,16 +17,29 @@ Addresses, counts and host-side names only: no game code.
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tools'))
+from compiled_code import compiled, undefined_macros  # noqa: E402
+
 FUNC = re.compile(r'DEFINE_REX_FUNC\(sub_([0-9A-Fa-f]{8})\)')
 MNEMONIC = re.compile(r'^[ \t]*// [a-z][a-z0-9_.]*[+-]?(?: [^\n]*)?\n(?![ \t]*//)', re.M)
-BIND = re.compile(r'(?P<macro>REX_HOOK(?:_RAW)?|REX_FUNC|[A-Z][A-Z0-9_]*_BIND(?:_[A-Z0-9]+)*)\(\s*(?:sub_|0x)?'
+BIND = re.compile(r'(?P<macro>REX_HOOK(?:_RAW)?|(?<!DECLARE_)REX_FUNC|[A-Z][A-Z0-9_]*_BIND(?:_[A-Z0-9]+)*)\(\s*(?:sub_|0x)?'
                   r'(?P<address>[0-9A-Fa-f]{8})\b\s*(?:,\s*(?P<handler>[A-Za-z_][A-Za-z0-9_:]*))?')
 COMMENT = re.compile(r'(?:^[ \t]*//[^\n]*\n)+', re.M)
+# A title function the port defines itself, and in its body the call of the Any360 native it runs, given the title's own
+# function: xdk::KIND(SetIndices)(ctx, base, &__imp__sub_...), xdk::D3dState<...>(ctx, base, &__imp__sub_...).
+WRITTEN = re.compile(r'\bvoid\s+sub_(?P<address>[0-9A-Fa-f]{8})\s*\(\s*PPCContext\b[^;{}]*\)\s*\{')
+NATIVE_CALL = re.compile(r'(?:\bxdk::(?P<handler>[A-Za-z_]\w*)(?:<[^;()]*>|\(\s*\w+\s*\))?|(?<![\w:])(?P<kind>KIND)\(\s*\w+\s*\))'
+                         r'\s*\(\s*ctx\s*,\s*base\s*,\s*&?\s*__imp__sub_(?P<address>[0-9A-Fa-f]{8})\b')
+# A title function the port rewrote itself (WRITTEN, no Any360 native in it) and registered under its own handler's name.
+REGISTERED = re.compile(r'^\s*ANY360_XDK_BOUND\(\s*(?P<address>[0-9A-Fa-f]{8})\s*,\s*(?P<handler>[A-Za-z_]\w*)\s*\)', re.M)
+OWN_REWRITE = 'own rewrite'  # the "macro" of such a binding
+ANY_COMMENT = re.compile(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.S)
 
 
 def read(path):
@@ -68,9 +81,39 @@ def bind_handler(m):
 
 
 def source_files(port_src):
-    """[(path relative to port_src, text)] of the port's C++ sources on disk."""
-    return [(str(path.relative_to(port_src)).replace('\\', '/'), read(path)) for path in sorted(port_src.rglob('*'))
-            if path.suffix in ('.cpp', '.h', '.inc', '.hpp')]
+    """[(path relative to port_src, text)] of the port's C++ sources on disk, without the code no build compiles."""
+    files = [(str(path.relative_to(port_src)).replace('\\', '/'), read(path)) for path in sorted(port_src.rglob('*'))
+             if path.suffix in ('.cpp', '.h', '.inc', '.hpp')]
+    undefined = undefined_macros([text for _, text in files], port_src)
+    return [(rel, compiled(text, undefined)) for rel, text in files]
+
+
+def written_bindings(text):
+    """[(address, handler)] of the functions of the title a source defines by hand to run an Any360 native
+    (WRITTEN, NATIVE_CALL). A call in a comment, or given another function than the one defined, binds nothing."""
+    if '__imp__sub_' not in text:
+        return []
+    code = ANY_COMMENT.sub(lambda m: m.group() if m.group()[0] == '"' else re.sub(r'[^\n]', ' ', m.group()), text)
+    out = []
+    for m in WRITTEN.finditer(code):
+        depth, end = 1, m.end()
+        while depth and end < len(code):
+            depth += {'{': 1, '}': -1}.get(code[end], 0)
+            end += 1
+        for call in NATIVE_CALL.finditer(code, m.end(), end):
+            if call.group('address').upper() == m.group('address').upper():
+                out.append((int(m.group('address'), 16), call.group('handler') or call.group('kind')))
+                break
+    return out
+
+
+def own_rewrites(text):
+    """[(address, handler)] of the functions of the title a source defines by hand and registers with ANY360_XDK_BOUND.
+    One defined and not registered is a hook around the title's own code (a trace, a count): not a rewrite."""
+    code = ANY_COMMENT.sub(lambda m: m.group() if m.group()[0] == '"' else re.sub(r'[^\n]', ' ', m.group()), text)
+    defined = {m.group('address').upper() for m in WRITTEN.finditer(code)}
+    return [(int(m.group('address'), 16), m.group('handler')) for m in REGISTERED.finditer(code)
+            if m.group('address').upper() in defined]
 
 
 def bindings(port_src):
@@ -99,6 +142,12 @@ def bindings_in(files):
                 entry['handler'] = bind_handler(m)
             if purpose and not entry['purpose']:
                 entry['purpose'] = purpose
+        for address, handler in written_bindings(text):
+            bound.setdefault(address, {'handler': handler, 'file': rel, 'purpose': '', 'impl': '', 'header': header,
+                                       'macro': ''})
+        for address, handler in own_rewrites(text):
+            bound.setdefault(address, {'handler': handler, 'file': rel, 'purpose': '', 'impl': '', 'header': header,
+                                       'macro': OWN_REWRITE})
     # The handler's definition usually lives in another file, under the comment that says what the replacement does:
     # that comment is the purpose, that file the implementation.
     by_handler = {}

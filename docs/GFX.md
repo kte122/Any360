@@ -1135,6 +1135,16 @@ the samples gives sample 0 and the edges are not smoothed. Off by default; the p
 city on the Radeon iGPU at 720p on 2 cores 47.0 -> 35.7 ms a frame (docs/perf/archive/2026-12-09-n100-guest-msaa-one-sample).
 Test: `gfx_render_tests` (2x MSAA drawn as one sample).
 
+### Render scale and host MSAA, one setting for every title (2026-12-24)
+
+`--any360_render_scale=1..4` and `--any360_msaa_samples=1|2|4|8` set the resolution scale and the host MSAA over the
+title's `GraphicsOptions::resolution_scale` and `msaa_samples`; 0 (the default) leaves the title's choice, and a value
+they do not take is logged and leaves it too. The log line "render targets at Nx the title's resolution, M sample(s) a
+pixel (host MSAA)" says what the renderer runs with. Host MSAA does not add to the passes of a title's own 2x MSAA:
+drawn as views, they keep the title's two samples. The period report's line "draws per frame in the title's own
+MSAA: A at 2x, B at 4x, of N" says how much of a frame that is.
+Tests: `host_system_tests` (the values), `host_rexglue_tests` (the settings reach the renderer).
+
 ### 2x depth layers loaded whole (2026-12-10)
 
 When rows written outside a 2x surface's layers are loaded into them again, a depth surface's layers take all its
@@ -1626,3 +1636,20 @@ Cost (`gfx_replay --bench --repeat 4`, pass 3, GPU ms a frame, before -> after):
 
 Using a draw is cheaper than the copy on the Radeon iGPU: the partial copy into a compressed depth image cost about
 30 ms a frame in Far Cry 3. The other rows are within run-to-run noise.
+
+### Half-float targets resolved to k_8_8_8_8 and k_2_10_10_10 on the GPU (2026-12-25)
+
+A half-float target (k_2_10_10_10_FLOAT, k_16_16_16_16_FLOAT, k_2_10_10_10_FLOAT_AS_16_16_16_16: host RGBA16F) resolved
+to a k_8_8_8_8 or a k_2_10_10_10 texture is converted by the resolve compute pass (`Fixed16Pass`, `kHalfToUnorm8` and
+`kHalfToUnorm10`, each with its red/blue swapped form) with the arithmetic of the CPU path: the pixel's samples summed,
+times 2^bias / samples, clamped to 0...1, red and blue swapped when asked, rounded (255, or 1023 and 3 for the alpha).
+
+- k_2_10_10_10 goes into an A2B10G10R10 image, the swapped components in it as they are in guest memory. It needs storage
+  writes on that format; a device without them keeps the CPU path. One sample of a 2x surface keeps it too.
+- A front buffer resolved this way with the red/blue swap is presented from guest memory, as the image's order is not the
+  one `Swap` presents in place; no known title does it.
+- `EnsureResolveImage` takes a spare image up again only when it has every usage asked for: a k_2_10_10_10 image made by
+  a blit has no storage writes.
+- Tests: `gfx_render_tests` "half floats to k_8_8_8_8 and k_2_10_10_10 on the GPU against the CPU path" and "... at scale
+  2"; `gfx_resolve_bench` compares and times both paths at Forza Motorsport 2's sizes.
+- Results: docs/perf/archive/2026-12-25-half-to-10-resolve/NOTES.md.

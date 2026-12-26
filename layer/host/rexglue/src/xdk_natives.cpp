@@ -1,3 +1,4 @@
+#include "any360/host/d3d_selftest_call.h"
 #include "any360/host/module_host.h"
 #include "any360/host/xdk_natives.h"
 
@@ -5,19 +6,23 @@
 #include "any360/xdk/xaudio_reverb.h"
 #include "any360/sys/xmem_stream.h"
 #include "xdk_sides.h"
+#include "any360/host/thread_stacks.h"
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/system/kernel_state.h>
 #include <rex/system/mmio_handler.h>
 #include <rex/system/xmemory.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <bit>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -94,10 +99,43 @@ constexpr uint32_t kMostChecked = 4u << 20;
 // The bytes compared on each side of a destination, to see a write outside it.
 constexpr uint32_t kMargin = 256;
 
-std::atomic<uint64_t> g_verified{0}, g_different{0};
+// What the slow paths count, also counted for the calling thread, so that the bound address a call came through
+// (Attribute below) gets the counts of its call: compared, different, not settled, not compared (declined, or left
+// to the title's code); and the kind of the thread's last call counted.
+enum Tally : int { kCompared, kDifferentTally, kNotSettledTally, kNotCompared, kTallies };
+thread_local uint64_t t_tally[kTallies] = {};
+thread_local uint32_t t_kind = kFunctions;
+template <int T>
+struct Tallied {
+  std::atomic<uint64_t> n{0};
+  uint64_t fetch_add(uint64_t v, std::memory_order order) {
+    t_tally[T] += v;
+    return n.fetch_add(v, order);
+  }
+  uint64_t load() const { return n.load(); }
+};
+template <int T>
+struct TalliedByKind {
+  std::atomic<uint64_t> n[kFunctions] = {};
+  struct Slot {
+    TalliedByKind* counts;
+    uint32_t f;
+    uint64_t fetch_add(uint64_t v, std::memory_order order) {
+      t_tally[T] += v;
+      t_kind = f;
+      return counts->n[f].fetch_add(v, order);
+    }
+    uint64_t load() const { return counts->n[f].load(); }
+  };
+  Slot operator[](uint32_t f) { return {this, f}; }
+};
+
+std::atomic<uint64_t> g_verified{0};
+Tallied<kDifferentTally> g_different;
 // With any360_xdk_skip: the functions that run their own code.
 bool g_skipped[kFunctions] = {};
-std::atomic<uint64_t> g_verified_by[kFunctions] = {}, g_declined_by[kFunctions] = {};
+TalliedByKind<kCompared> g_verified_by;
+TalliedByKind<kNotCompared> g_declined_by;
 // Calls during which bytes next to the destination changed, while the function's own code ran and while the
 // replacement ran. A function that writes outside its destination does it at every such call and only on its own
 // side; a few calls on either side are another thread writing its own data there at that moment.
@@ -108,11 +146,40 @@ std::atomic<uint64_t> g_around_logged{0};
 // function that is wrong for an input is wrong at every try.
 std::atomic<uint64_t> g_settled[kFunctions] = {};
 constexpr int kTries = 3;
-// Calls whose two sides still differed after kTries and whose source was not the same after the last side as before
-// the first: another thread rewrote what they copy (counted apart from the differences, which keep an unchanged
-// source).
-std::atomic<uint64_t> g_source_rewritten[kFunctions] = {};
-std::atomic<uint64_t> g_source_rewritten_total{0};
+// The copies of `size` bytes whose two sides still differed after kTries (differed live), and what running both
+// sides again on a frozen copy of the source as it was before the first side gave: the same (counted apart, never
+// as the same), or not run (not settled: no scratch, a source overlapping the destination or not plain memory).
+// Those that differ on the frozen copy too count as different.
+std::atomic<uint64_t> g_differed_live[kFunctions] = {}, g_frozen_same[kFunctions] = {}, g_not_settled[kFunctions] = {};
+std::atomic<uint64_t> g_differed_live_total{0}, g_frozen_same_total{0};
+Tallied<kNotSettledTally> g_not_settled_total;
+// The copies that differed live: by caller, by number of differing bytes, and each side's differing bytes by what
+// they match (the source's snapshot, the source as it is after the sides, neither).
+struct LiveDifferences {
+  std::mutex lock;
+  std::vector<std::pair<uint32_t, uint64_t>> callers, not_settled_callers;
+  uint64_t other_callers = 0, other_not_settled_callers = 0;
+  uint64_t by_bytes[33] = {};
+  uint64_t own[3] = {}, native[3] = {};
+};
+LiveDifferences g_live;
+constexpr size_t kCallersKept = 32;
+void CountCaller(std::vector<std::pair<uint32_t, uint64_t>>& callers, uint64_t& other, uint32_t caller) {
+  for (auto& entry : callers) {
+    if (entry.first == caller) {
+      ++entry.second;
+      return;
+    }
+  }
+  if (callers.size() < kCallersKept) callers.emplace_back(caller, 1);
+  else ++other;
+}
+// Where the frozen copies run: a guest buffer for each thread, grown as needed, or the one a test gives.
+struct Scratch {
+  uint32_t at = 0, size = 0;
+};
+Scratch g_test_scratch;
+thread_local Scratch t_scratch;
 
 // Timed calls by function and size class (class c: sizes with bit_width c, so 0, 1, 2-3, 4-7, ...).
 struct Timed {
@@ -149,6 +216,31 @@ uint64_t Ticks() {
 #endif
 }
 
+// OldD3dLayout's line: once the process's settings are resolved (its log is open), once.
+std::atomic<bool> g_old_layout{false}, g_log_ready{false};
+std::atomic<uint64_t> g_old_layouts_logged{0};
+void LogOldD3dLayout() {
+  if (!g_old_layout.load() || !g_log_ready.load()) return;
+  uint64_t none = 0;
+  if (!g_old_layouts_logged.compare_exchange_strong(none, 1)) return;
+  REXLOG_ERROR(
+      "Any360 D3D: this title was built with an old src/d3d_layout.h, without its runtime's dirty bits or flag bits: the D3D natives "
+      "that need them are off and the title's own code runs (correct, slower). In the Any360 checkout run "
+      "\"python tools/d3d_layout_header.py <title> --out <title repository>/src/d3d_layout.h\", then build the title "
+      "again");
+}
+void ReportBoundAtExit();
+
+// DrawUpFormUnread's line, under the same rule.
+std::atomic<bool> g_draw_up_unread{false}, g_draw_up_logged{false};
+void LogDrawUpFormUnread() {
+  if (!g_draw_up_unread.load(std::memory_order_relaxed) || !g_log_ready.load(std::memory_order_relaxed)) return;
+  if (g_draw_up_logged.exchange(true)) return;
+  REXLOG_ERROR(
+      "Any360 D3D: DrawVerticesUP is bound and the title's d3d_layout.h does not say how it ends: the title's own code runs "
+      "(correct, slower). Let the build make the header: any360_d3d_layout(<target> <title> <generated folder>)");
+}
+
 Mode Resolve(uint8_t* base) {
   // The physical view's host offset: what the runtime adds for guest addresses from 0xE0000000.
   g_memory.base = base;
@@ -167,6 +259,7 @@ Mode Resolve(uint8_t* base) {
     REXLOG_INFO("Any360 xdk: any360_xdk_skip \"{}\": as host routines: {}", skip, native);
   } else if (REXCVAR_GET(any360_xdk_verify)) {
     mode = Mode::kVerify;
+    std::atexit(&ReportBoundAtExit);
   } else if (REXCVAR_GET(any360_xdk_bench)) {
     mode = Mode::kBench;
     // What reading the clock twice costs, taken off every timed call.
@@ -179,12 +272,18 @@ Mode Resolve(uint8_t* base) {
     g_ticks_start = Ticks();
     g_clock_start = std::chrono::steady_clock::now();
   }
+  g_log_ready.store(true);
+  LogOldD3dLayout();
+  LogDrawUpFormUnread();
+  d3d::WatchSelfTest();
   REXLOG_INFO("Any360 xdk: bound library functions run {}",
               mode == Mode::kNative     ? "as host routines"
               : mode == Mode::kOriginal ? "their own code (any360_xdk_natives off)"
               : mode == Mode::kSelect   ? "as host routines but those skipped (any360_xdk_skip)"
               : mode == Mode::kVerify   ? "both ways, compared (any360_xdk_verify)"
                                         : "both ways, timed (any360_xdk_bench)");
+  // The state natives' calls take their slow path, which starts the self-test; none is skipped.
+  if (mode == Mode::kNative && d3d::SelfTestAsked()) mode = Mode::kSelect;
   g_mode = mode;
   return mode;
 }
@@ -203,6 +302,7 @@ struct Call {
   // The bytes the call is about to write: [dest, dest + size) for most, found by Accepts for the string functions
   // that write to where a string ends or as far as one goes.
   any360::xdk::Range write;
+  uint64_t size_register;
 };
 
 // Whether the replacement takes the call, known before anything runs: the test the replacement itself makes. Says
@@ -246,7 +346,7 @@ bool Native(Function function, Call& c) {
     case Function::kMemset: return any360::xdk::CrtMemset(g_memory, c.dest, c.second, c.size);
     case Function::kXMemSet:
       return any360::xdk::XMemSet(g_memory, c.dest, c.second, c.size, c.size < 16 || VectorStepIs16(c.value));
-    case Function::kMemmove: return any360::xdk::CrtMemmove(g_memory, c.dest_register, c.second, c.size, c.stack_pointer);
+    case Function::kMemmove: return any360::xdk::CrtMemmove(g_memory, c.dest_register, c.second, c.size_register, c.stack_pointer, c.result);
     case Function::kStrncpy: return any360::xdk::CrtStrncpy(g_memory, c.dest, c.second, c.size);
     case Function::kWcsncpy: return any360::xdk::CrtWcsncpy(g_memory, c.dest, c.second, c.size);
     case Function::kWcscpy: return any360::xdk::CrtWcscpy(g_memory, c.dest, c.second);
@@ -265,7 +365,7 @@ bool IsPure(Function function) {
 // The functions that write and leave a value of their own in r3 (the others that write return r3 as it came).
 bool ReturnsValue(Function function) {
   return function == Function::kMbtowc || function == Function::kFinite || function == Function::kIsnan ||
-         function == Function::kSptype || function == Function::kGetExp;
+         function == Function::kSptype || function == Function::kGetExp || function == Function::kMemmove;
 }
 // The functions that leave a double in f1.
 bool ReturnsDouble(Function function) { return function == Function::kSetExp || function == Function::kAddExp; }
@@ -375,6 +475,27 @@ any360::xdk::Range SourceRead(Function function, const Call& c) {
   }
 }
 
+// The bytes a sized copy whose source overlaps what it writes reads and writes: from the lower start to the higher
+// end. None for the others.
+any360::xdk::Range OverlapSpan(Function function, const Call& c) {
+  switch (function) {
+    case Function::kMemcpy:
+    case Function::kCopyForward:
+    case Function::kMemmove:
+    case Function::kXMemCpy: {
+      if (!c.size || any360::xdk::AreApart(c.write.at, c.second, c.write.size) || c.write.at != c.dest ||
+          c.write.size != c.size) {
+        return {};
+      }
+      const uint32_t low = std::min(c.dest, c.second);
+      const uint64_t high = std::max(uint64_t(c.dest) + c.size, uint64_t(c.second) + c.size);
+      if (high - low > 2ull * kMostChecked || !any360::xdk::IsPlainMemory(low, uint32_t(high - low))) return {};
+      return {low, uint32_t(high - low)};
+    }
+    default: return {};
+  }
+}
+
 // The 8 bytes below the stack pointer are compared for the functions that are leaves (memcpy leaves its
 // destination there; the others leave it alone). XMemCpy and XMemSet build a frame there, which no caller can see.
 bool ComparesStackSlot(Function function) { return function != Function::kXMemCpy && function != Function::kXMemSet; }
@@ -417,6 +538,329 @@ std::string CountsByFunction(const std::atomic<uint64_t>* counts) {
     if (const uint64_t n = counts[f].load()) text += (text.empty() ? "" : ", ") + std::string(kNames[f]) + " " + std::to_string(n);
   }
   return text.empty() ? "none" : text;
+}
+template <int T>
+std::string CountsByFunction(const TalliedByKind<T>& counts) {
+  return CountsByFunction(counts.n);
+}
+
+// The bound guest addresses (RegisterBound, from the ANY360_XDK_BIND lines' static initializers) by the title's own
+// code each binding passes its handler, with the counts of the calls that came through each under the verify. A
+// host function several addresses share (merged by the recompiler or folded by the linker) keeps them all and counts
+// their calls together; a function no ANY360_XDK_BIND line registered gets an entry, without an address, at its
+// first counted call.
+struct Bound {
+  std::vector<uint32_t> addresses;
+  std::string handler;
+  // False for a handler whose verify counts by kind only (CountedByAddress).
+  bool counted = true;
+  std::atomic<uint32_t> kind{kFunctions};
+  std::atomic<uint64_t> counts[kTallies] = {};
+  // For a function no binding registered: its name in the symbols, looked up at the first report.
+  std::string symbol;
+};
+struct BoundTable {
+  std::mutex lock;
+  std::vector<std::pair<uintptr_t, std::unique_ptr<Bound>>> entries;
+  Bound* Find(uintptr_t key) {
+    for (auto& [k, bound] : entries) {
+      if (k == key) return bound.get();
+    }
+    return nullptr;
+  }
+};
+BoundTable& Bounds() {
+  static BoundTable table;
+  return table;
+}
+thread_local uintptr_t t_bound_key = 0;
+thread_local Bound* t_bound = nullptr;
+Bound& BoundFor(GuestFunction original) {
+  const uintptr_t key = reinterpret_cast<uintptr_t>(original);
+  if (t_bound && t_bound_key == key) return *t_bound;
+  BoundTable& table = Bounds();
+  std::lock_guard<std::mutex> hold(table.lock);
+  Bound* bound = table.Find(key);
+  if (!bound) {
+    table.entries.emplace_back(key, std::make_unique<Bound>());
+    bound = table.entries.back().second.get();
+  }
+  t_bound_key = key, t_bound = bound;
+  return *bound;
+}
+// The counts of the calls made while it lives, less those of the calls nested in it (a bound function the slow path
+// runs, as the I3DL2 process runs its reverb), go to the bound address `original` came from: under the verify only,
+// and only from the slow paths (the native path never builds one).
+thread_local uint64_t t_attributed[kTallies] = {};
+class Attribute {
+ public:
+  explicit Attribute(GuestFunction original) : original_(original) {
+    for (int k = 0; k < kTallies; ++k) start_[k] = t_tally[k], attributed_start_[k] = t_attributed[k];
+  }
+  ~Attribute() {
+    if (g_mode != Mode::kVerify) return;
+    uint64_t delta[kTallies];
+    bool any = false;
+    for (int k = 0; k < kTallies; ++k) {
+      delta[k] = (t_tally[k] - start_[k]) - (t_attributed[k] - attributed_start_[k]);
+      any = any || delta[k];
+    }
+    if (!any) return;
+    Bound& bound = BoundFor(original_);
+    uint32_t unknown = kFunctions;
+    bound.kind.compare_exchange_strong(unknown, t_kind, std::memory_order_relaxed);
+    for (int k = 0; k < kTallies; ++k) {
+      bound.counts[k].fetch_add(delta[k], std::memory_order_relaxed);
+      t_attributed[k] += delta[k];
+    }
+  }
+  Attribute(const Attribute&) = delete;
+  Attribute& operator=(const Attribute&) = delete;
+
+ private:
+  GuestFunction original_;
+  uint64_t start_[kTallies], attributed_start_[kTallies];
+};
+
+// A function no binding registered (a title's own bind macro): its guest address from its name in the executable's
+// or the module's symbols (__imp__sub_<address>, the title's own code a binding passes), or its symbol text.
+std::string UnregisteredName(uintptr_t key, Bound& bound) {
+  if (bound.symbol.empty()) bound.symbol = any360::host::diagnostics::Describe(uint64_t(key));
+  const std::string& s = bound.symbol;
+  for (size_t at = s.find("sub_"); at != std::string::npos; at = s.find("sub_", at + 4)) {
+    const std::string digits = s.substr(at + 4, 8);
+    if (digits.size() == 8 && digits.find_first_not_of("0123456789ABCDEFabcdef") == std::string::npos &&
+        (at + 12 >= s.size() || !std::isxdigit(uint8_t(s[at + 12])))) {
+      return digits + " (not registered by a binding; address from the symbols: " + s + ")";
+    }
+  }
+  return "host function " + s + " (not registered by a binding; no guest address in its symbols)";
+}
+std::string BoundName(uintptr_t key, Bound& bound) {
+  if (bound.addresses.empty()) return UnregisteredName(key, bound);
+  std::string text;
+  for (const uint32_t address : bound.addresses) text += fmt::format("{}{:08X}", text.empty() ? "" : "=", address);
+  if (bound.addresses.size() > 1) text += " (one host function: counted together)";
+  return text;
+}
+std::string BoundCountsText(const Bound& bound) {
+  return fmt::format("{} compared, {} different, {} not settled, {} not compared", bound.counts[kCompared].load(),
+                     bound.counts[kDifferentTally].load(), bound.counts[kNotSettledTally].load(),
+                     bound.counts[kNotCompared].load());
+}
+// The counts by bound address, a line a kind: with `all`, every kind and the addresses bound with no call counted yet
+// (their kind is known from another address with the same handler that has one; otherwise listed by handler);
+// without, the kinds with more than one address, then in one line each other kind with its one address.
+std::vector<std::string> BoundLines(bool all) {
+  std::vector<std::string> lines;
+  std::string single;
+  BoundTable& table = Bounds();
+  std::lock_guard<std::mutex> hold(table.lock);
+  std::vector<std::pair<std::string, uint32_t>> kind_of_handler;
+  for (const auto& [key, bound] : table.entries) {
+    if (const uint32_t kind = bound->kind.load(); kind < kFunctions) kind_of_handler.emplace_back(bound->handler, kind);
+  }
+  const auto kind_of = [&](const Bound& bound) {
+    if (const uint32_t kind = bound.kind.load(); kind < kFunctions) return kind;
+    for (const auto& [handler, kind] : kind_of_handler) {
+      if (!handler.empty() && handler == bound.handler) return kind;
+    }
+    return kFunctions;
+  };
+  for (uint32_t f = 0; f <= kFunctions; ++f) {
+    std::string text, not_counted;
+    size_t addresses = 0;
+    for (const auto& [key, bound] : table.entries) {
+      if (kind_of(*bound) != f) continue;
+      if (f == kFunctions && !bound->counted) {
+        not_counted += fmt::format("{}{} ({})", not_counted.empty() ? "" : "; ", BoundName(key, *bound), bound->handler);
+        continue;
+      }
+      ++addresses;
+      text += fmt::format("{}{}{}: {}", text.empty() ? "" : "; ", BoundName(key, *bound),
+                          f == kFunctions ? " (" + bound->handler + ")" : "", BoundCountsText(*bound));
+    }
+    if (all && !not_counted.empty()) {
+      lines.push_back("bound, not counted (their verify counts by kind only): " + not_counted);
+    }
+    if (!addresses || (!all && f == kFunctions)) continue;
+    if (f == kFunctions) {
+      lines.push_back("bound, no call counted yet: " + text);
+    } else if (!all && addresses < 2) {
+      single += fmt::format("{}{} {}", single.empty() ? "" : "; ", kNames[f], text);
+    } else {
+      lines.push_back(fmt::format("{}: {}", kNames[f], text));
+    }
+  }
+  if (!single.empty()) lines.push_back("kinds with one address known: " + single);
+  if (all) {
+    lines.push_back("the bindings a title makes with its own macros (not ANY360_XDK_BIND) are listed once a call of "
+                    "theirs is counted: those never called cannot be shown");
+  }
+  return lines;
+}
+void ReportBound(bool all) {
+  for (const std::string& line : BoundLines(all)) REXLOG_INFO("Any360 xdk verify by address: {}", line);
+}
+// The handlers whose verify, when they have one, runs outside the slow paths that hold an Attribute.
+bool CountedByAddress(const std::string& handler) {
+  static constexpr std::string_view kByKindOnly[] = {
+      "XMemCreateDecompressionContext", "XMemResetDecompressionContext", "XMemDestroyDecompressionContext",
+      "XMemDecompressStream", "XapiSwitchToFiber", "XapiDeleteFiber", "XapiConvertFiberToThread", "D3dGpuWaitStep"};
+  return std::find(std::begin(kByKindOnly), std::end(kByKindOnly), handler) == std::end(kByKindOnly);
+}
+std::atomic<bool> g_bound_reported{false};
+void ReportBoundAtExit() {
+  if (g_mode == Mode::kVerify && !g_bound_reported.exchange(true)) ReportBound(true);
+}
+
+// The guest address of `bytes` of scratch for this thread, 4 KB-aligned; 0 when there is none.
+uint32_t ScratchFor(uint32_t bytes) {
+  if (g_test_scratch.size) return bytes <= g_test_scratch.size ? g_test_scratch.at : 0;
+  if (t_scratch.size >= bytes) return t_scratch.at;
+  rex::system::KernelState* const kernel = rex::system::kernel_state();
+  if (!kernel || !kernel->memory()) return 0;
+  if (t_scratch.at) kernel->memory()->SystemHeapFree(t_scratch.at);
+  t_scratch = {};
+  if (const uint32_t at = kernel->memory()->SystemHeapAlloc(bytes, 4096)) t_scratch = {at, bytes};
+  return t_scratch.at;
+}
+
+bool IsSizedCopy(Function function) {
+  return function == Function::kMemcpy || function == Function::kCopyForward || function == Function::kMemmove ||
+         function == Function::kXMemCpy;
+}
+
+enum class Frozen { kSame, kDifferent, kNotSettled };
+
+// Both sides of a sized copy again, in the order the live run took, on a frozen copy of the source (`source_before`,
+// its bytes before the first side) placed at the source's offset in a 4 KB page, into a scratch destination at the
+// destination's offset in a page, each side starting from the same scratch bytes. A source that overlaps the
+// destination is frozen with it: `span`, the bytes from the lower start to the higher end (`span_before`, as they were
+// before the first side), goes into the scratch at its offset in a page, source and destination at their distance. Compared as the live sides are:
+// the bytes written, the doubleword below the stack pointer, r3. The title's memory and registers are left as they
+// were: the scratch is the thread's own, and the 2 KB below the stack pointer, where the sides keep their frame
+// and memcpy its doubleword, are put back.
+Frozen RunFrozen(Function function, const Call& live, const PPCContext& ctx, uint8_t* base, GuestFunction original,
+                 const std::vector<uint8_t>& source_before, const any360::xdk::Range& span,
+                 const std::vector<uint8_t>& span_before, bool in_place) {
+  const uint32_t size = live.size;
+  const bool overlapping = span.size != 0;
+  if (!size || size > kMostChecked || live.write.at != live.dest || live.write.size != size ||
+      (overlapping ? span_before.size() != span.size : source_before.size() != size)) {
+    return Frozen::kNotSettled;
+  }
+  const uint32_t area = ((overlapping ? span.size + (span.at & 0xFFFu) : size + (live.second & 0xFFFu)) + 0xFFFu) & ~0xFFFu;
+  const uint32_t second_area = overlapping ? 0 : (size + (live.dest & 0xFFFu) + 0xFFFu) & ~0xFFFu;
+  const uint32_t scratch = ScratchFor(area + second_area);
+  if (!scratch) return Frozen::kNotSettled;
+  const uint32_t span_at = scratch + (span.at & 0xFFFu);
+  const uint32_t source = overlapping ? span_at + (live.second - span.at) : scratch + (live.second & 0xFFFu);
+  const uint32_t dest = overlapping ? span_at + (live.dest - span.at) : scratch + area + (live.dest & 0xFFFu);
+  if (overlapping ? !any360::xdk::IsPlainMemory(span_at, span.size)
+                  : !any360::xdk::IsPlainMemory(source, size) || !any360::xdk::IsPlainMemory(dest, size)) {
+    return Frozen::kNotSettled;
+  }
+  const uint32_t frame = live.stack_pointer - 2048u;
+  if (!any360::xdk::IsPlainMemory(frame, 2048)) return Frozen::kNotSettled;
+  uint8_t* const frame_bytes = g_memory.Host(frame);
+  const std::vector<uint8_t> frame_before(frame_bytes, frame_bytes + 2048);
+  uint8_t* const from = g_memory.Host(source);
+  uint8_t* const to = g_memory.Host(dest);
+  uint8_t* const slot = g_memory.Host(live.stack_pointer - 8);
+  std::vector<uint8_t> dest_start;
+  if (!overlapping) dest_start.assign(g_memory.Host(live.dest), g_memory.Host(live.dest) + size);
+  const auto reset = [&] {
+    if (overlapping) {
+      std::memcpy(g_memory.Host(span_at), span_before.data(), span.size);
+    } else {
+      std::memcpy(from, source_before.data(), size);
+      std::memcpy(to, dest_start.data(), size);
+    }
+    std::memcpy(frame_bytes, frame_before.data(), 2048);
+  };
+  constexpr uint64_t kHigh = 0xFFFFFFFF00000000ull;
+  Call call = live;
+  call.dest_register = (live.dest_register & kHigh) | dest;
+  call.dest = dest, call.second = source, call.write = {dest, size};
+  PPCContext reference = ctx;
+  reference.r3.u64 = call.dest_register;
+  reference.r4.u64 = (ctx.r4.u64 & kHigh) | source;
+  std::vector<uint8_t> first(size);
+  uint8_t slot_first[8];
+  bool taken;
+  if (in_place) {
+    reset();
+    taken = Native(function, call);
+    std::memcpy(first.data(), to, size);
+    std::memcpy(slot_first, slot, 8);
+    reset();
+    original(reference, base);
+  } else {
+    reset();
+    original(reference, base);
+    std::memcpy(first.data(), to, size);
+    std::memcpy(slot_first, slot, 8);
+    reset();
+    taken = Native(function, call);
+  }
+  const bool same = std::memcmp(to, first.data(), size) == 0 &&
+                    (!ComparesStackSlot(function) || std::memcmp(slot, slot_first, 8) == 0) &&
+                    (ReturnsValue(function) ? call.result == reference.r3.u64 : uint32_t(call.dest_register) == reference.r3.u32);
+  std::memcpy(frame_bytes, frame_before.data(), 2048);
+  if (!taken) return Frozen::kNotSettled;
+  return same ? Frozen::kSame : Frozen::kDifferent;
+}
+
+// A copy that differed live: its caller, how many bytes differ, and what each side's differing bytes match.
+void CountLive(uint32_t caller, const uint8_t* own, const uint8_t* native, uint32_t size, const uint8_t* snapshot,
+               const uint8_t* now) {
+  uint64_t differing = 0, own_class[3] = {}, native_class[3] = {};
+  const auto classify = [&](uint64_t* classes, uint32_t i, uint8_t value) {
+    if (snapshot && value == snapshot[i]) ++classes[0];
+    else if (now && value == now[i]) ++classes[1];
+    else ++classes[2];
+  };
+  for (uint32_t i = 0; i < size; ++i) {
+    if (own[i] == native[i]) continue;
+    ++differing;
+    classify(own_class, i, own[i]);
+    classify(native_class, i, native[i]);
+  }
+  std::lock_guard<std::mutex> hold(g_live.lock);
+  CountCaller(g_live.callers, g_live.other_callers, caller);
+  ++g_live.by_bytes[std::bit_width(differing)];
+  for (int k = 0; k < 3; ++k) g_live.own[k] += own_class[k], g_live.native[k] += native_class[k];
+}
+
+std::string CallersText(const std::vector<std::pair<uint32_t, uint64_t>>& callers, uint64_t other) {
+  std::vector<std::pair<uint64_t, uint32_t>> sorted;
+  for (const auto& [caller, n] : callers) sorted.emplace_back(n, caller);
+  std::sort(sorted.rbegin(), sorted.rend());
+  std::string text;
+  for (const auto& [n, caller] : sorted) text += fmt::format("{}{:08X} x {}", text.empty() ? "" : ", ", caller, n);
+  if (other) text += fmt::format("{}others x {}", text.empty() ? "" : ", ", other);
+  return text.empty() ? "none" : text;
+}
+
+// The copies' line of the verify report.
+void ReportLive() {
+  std::lock_guard<std::mutex> hold(g_live.lock);
+  std::string sizes;
+  for (uint32_t c = 0; c < 33; ++c) {
+    if (!g_live.by_bytes[c]) continue;
+    const uint64_t low = c ? 1ull << (c - 1) : 0, high = c ? (1ull << c) - 1 : 0;
+    sizes += fmt::format(" [{}-{}: {}]", low, high, g_live.by_bytes[c]);
+  }
+  REXLOG_INFO("Any360 xdk verify, copies: {} differed live ({}); of them {} the same on a frozen copy of the source "
+              "({}), {} not settled ({}; callers: {}); differed live by caller: {}; differing bytes a call:{}; the "
+              "differing bytes of the function's own code: {} match the source's snapshot, {} the source now, {} "
+              "neither; of the replacement: {}, {}, {} neither",
+              g_differed_live_total.load(), CountsByFunction(g_differed_live), g_frozen_same_total.load(),
+              CountsByFunction(g_frozen_same), g_not_settled_total.load(), CountsByFunction(g_not_settled),
+              CallersText(g_live.not_settled_callers, g_live.other_not_settled_callers),
+              CallersText(g_live.callers, g_live.other_callers), sizes.empty() ? " none" : sizes, g_live.own[0],
+              g_live.own[1], g_live.own[2], g_live.native[0], g_live.native[1], g_live.native[2]);
 }
 
 // The timed calls so far, a line a function: for each size class its calls and the nanoseconds a call of the
@@ -462,12 +906,13 @@ void ReportTimes() {
 }  // namespace
 
 void RunSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_t value) {
+  const Attribute attribute(original);
   Mode mode = g_mode;
   if (mode == Mode::kUnresolved) mode = Resolve(base);
   // Both sides start as the function's own code does: with a store of a double, which turns the host's
   // flush-to-zero mode off. Done on the title's registers, so that the copies the sides run on agree with them.
   if (TakesDouble(function)) ctx.fpscr.disableFlushMode();
-  Call call{ctx.r3.u64, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r1.u32, value, ctx.r13.u32, ctx.r3.u64, ctx.f1.u64, ctx.f1.u64, {}};
+  Call call{ctx.r3.u64, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r1.u32, value, ctx.r13.u32, ctx.r3.u64, ctx.f1.u64, ctx.f1.u64, {}, ctx.r5.u64};
   const uint64_t dest_register = call.dest_register;
   const uint32_t second = call.second, stack_pointer = call.stack_pointer;
   uint32_t dest = call.dest, size = call.size;
@@ -585,9 +1030,10 @@ void RunSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction or
     // returned; and the bytes around the destination, which neither should change. The function's own code runs
     // on a copy of the registers and runs last when the call runs in place: its result is what stays.
     const Margins margins = MarginsOf(call);
-    const std::vector<uint8_t> around_before = ReadMargins(margins);
     const any360::xdk::Range source = SourceRead(function, call);
     const std::vector<uint8_t> source_before(g_memory.Host(source.at), g_memory.Host(source.at) + source.size);
+    const any360::xdk::Range span = OverlapSpan(function, call);
+    const std::vector<uint8_t> span_before(g_memory.Host(span.at), g_memory.Host(span.at) + span.size);
     PPCContext reference = ctx;
     std::vector<uint8_t> first;
     uint8_t slot_first[8];
@@ -601,26 +1047,31 @@ void RunSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction or
         reference = ctx;
         call.result = ctx.r3.u64;
       }
+      // The bytes around are read just before and just after each side: the same span of time watched for both.
       if (in_place) {
+        const std::vector<uint8_t> before_native = ReadMargins(margins);
         Native(function, call);
+        const std::vector<uint8_t> after_native = ReadMargins(margins);
         first.assign(target, target + size);
         std::memcpy(slot_first, slot, 8);
-        const std::vector<uint8_t> around_native = ReadMargins(margins);
+        const std::vector<uint8_t> before_own = ReadMargins(margins);
         original(reference, base);
         if (!tries) {
-          native_outside = around_native != around_before;
-          own_code_outside = ReadMargins(margins) != around_native;
+          own_code_outside = ReadMargins(margins) != before_own;
+          native_outside = after_native != before_native;
         }
       } else {
+        const std::vector<uint8_t> before_own = ReadMargins(margins);
         original(reference, base);
+        const std::vector<uint8_t> after_own = ReadMargins(margins);
         first.assign(target, target + size);
         std::memcpy(slot_first, slot, 8);
-        const std::vector<uint8_t> around_own = ReadMargins(margins);
         put_back();
+        const std::vector<uint8_t> before_native = ReadMargins(margins);
         Native(function, call);
         if (!tries) {
-          own_code_outside = around_own != around_before;
-          native_outside = ReadMargins(margins) != around_own;
+          native_outside = ReadMargins(margins) != before_native;
+          own_code_outside = after_own != before_own;
         }
       }
       same_bytes = std::memcmp(target, first.data(), size) == 0;
@@ -629,19 +1080,17 @@ void RunSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction or
       if (ReturnsDouble(function)) same_r3 = same_r3 && call.f1_result == reference.f1.u64;
       if (same_bytes && same_slot && same_r3) break;
     }
-    const bool source_rewritten =
-        source.size && std::memcmp(g_memory.Host(source.at), source_before.data(), source.size) != 0;
     if (tries && tries < kTries) g_settled[f].fetch_add(1, std::memory_order_relaxed);
     g_verified_by[f].fetch_add(1, std::memory_order_relaxed);
     const uint64_t verified = g_verified.fetch_add(1, std::memory_order_relaxed) + 1;
     if (verified == 1000 || verified % 1000000 == 0) {
       REXLOG_INFO("Any360 xdk: {} calls verified against the functions' own code ({}), {} different; bytes next to a "
                   "destination changed during its own code: {}; during the replacement: {}; left to its own code: {}; "
-                  "different at first and the same when run again (another thread wrote meanwhile): {}; different with "
-                  "their source rewritten meanwhile (not counted as different): {} ({})",
+                  "different at first and the same when run again (another thread wrote meanwhile): {}",
                   verified, CountsByFunction(g_verified_by), g_different.load(), CountsByFunction(g_around_own),
-                  CountsByFunction(g_around_native), CountsByFunction(g_declined_by), CountsByFunction(g_settled),
-                  g_source_rewritten_total.load(), CountsByFunction(g_source_rewritten));
+                  CountsByFunction(g_around_native), CountsByFunction(g_declined_by), CountsByFunction(g_settled));
+      if (g_differed_live_total.load()) ReportLive();
+      ReportBound(false);
     }
     if (own_code_outside || native_outside) {
       if (own_code_outside) g_around_own[f].fetch_add(1, std::memory_order_relaxed);
@@ -656,22 +1105,48 @@ void RunSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction or
       if (ReturnsValue(function)) ctx.r3.u64 = reference.r3.u64;
       return;
     }
-    if (source_rewritten) {
-      g_source_rewritten[f].fetch_add(1, std::memory_order_relaxed);
-      if (g_source_rewritten_total.fetch_add(1, std::memory_order_relaxed) < 20) {
-        REXLOG_WARN("Any360 xdk: {} r3 {:016X} source {:08X} size {} (called from {:08X}): the sides differ and the "
-                    "source changed between the first side and the last (another thread rewrote it): not counted as "
-                    "different",
-                    kNames[f], dest_register, second, size, uint32_t(ctx.lr));
+    // In place the replacement ran first (`first`) and the function's own code last (`target`); otherwise the other
+    // way round.
+    const uint8_t* own_bytes = in_place ? target : first.data();
+    const uint8_t* native_bytes = in_place ? first.data() : target;
+    const uint8_t* own_slot = in_place ? slot : slot_first;
+    const uint8_t* native_slot = in_place ? slot_first : slot;
+    Frozen frozen = Frozen::kDifferent;
+    const bool rerun = IsSizedCopy(function) && call.size && !(same_bytes && same_slot);
+    if (rerun) {
+      const uint32_t caller = uint32_t(ctx.lr);
+      g_differed_live[f].fetch_add(1, std::memory_order_relaxed);
+      g_differed_live_total.fetch_add(1, std::memory_order_relaxed);
+      const uint8_t* const snapshot = source.size == size ? source_before.data()
+                                      : span.size        ? span_before.data() + (call.second - span.at)
+                                                         : nullptr;
+      CountLive(caller, own_bytes, native_bytes, size, snapshot, source.size == size ? g_memory.Host(source.at) : nullptr);
+      frozen = source.size || span.size
+                   ? RunFrozen(function, call, ctx, base, original, source_before, span, span_before, in_place)
+                   : Frozen::kNotSettled;
+      if (frozen == Frozen::kSame) {
+        g_frozen_same[f].fetch_add(1, std::memory_order_relaxed);
+        if (g_frozen_same_total.fetch_add(1, std::memory_order_relaxed) < 20) {
+          REXLOG_WARN("Any360 xdk: {} r3 {:016X} source {:08X} size {} (called from {:08X}): the sides differ live and "
+                      "are the same on a frozen copy of the source (another thread rewrote it meanwhile)",
+                      kNames[f], dest_register, second, size, caller);
+        }
+      } else if (frozen == Frozen::kNotSettled) {
+        g_not_settled[f].fetch_add(1, std::memory_order_relaxed);
+        {
+          std::lock_guard<std::mutex> hold(g_live.lock);
+          CountCaller(g_live.not_settled_callers, g_live.other_not_settled_callers, caller);
+        }
+        if (g_not_settled_total.fetch_add(1, std::memory_order_relaxed) < 20) {
+          REXLOG_WARN("Any360 xdk: {} r3 {:016X} source {:08X} size {} (called from {:08X}): the sides differ live and "
+                      "could not run on a frozen copy of the source: not settled",
+                      kNames[f], dest_register, second, size, caller);
+        }
       }
-    } else if (g_different.fetch_add(1, std::memory_order_relaxed) < 20) {
-      // In place the replacement ran first (`first`) and the function's own code last (`target`); otherwise the other
-      // way round.
-      const uint8_t* own_bytes = in_place ? target : first.data();
-      const uint8_t* native_bytes = in_place ? first.data() : target;
-      const uint8_t* own_slot = in_place ? slot : slot_first;
-      const uint8_t* native_slot = in_place ? slot_first : slot;
+    }
+    if (frozen == Frozen::kDifferent && g_different.fetch_add(1, std::memory_order_relaxed) < 20) {
       std::string detail;
+      if (rerun) detail += " (different on a frozen copy of the source too)";
       if (!same_bytes) {
         detail += " (" + DescribeBytes(own_bytes, native_bytes, size, source.size ? g_memory.Host(source.at) : nullptr) + ")";
       }
@@ -881,6 +1356,7 @@ void RunSides(Mode mode, const Sides& s, PPCContext& ctx, uint8_t* base, GuestFu
                   verified, CountsByFunction(g_verified_by), g_different.load(), CountsByFunction(g_declined_by),
                   CountsByFunction(g_settled), any360::xdk::ppc_model::g_promoted_loops.load(),
                   any360::xdk::ppc_model::g_plain_loops.load());
+      ReportBound(false);
     }
     if (!(same_bytes && !register_differs) && g_different.fetch_add(1, std::memory_order_relaxed) < 20) {
       REXLOG_ERROR("Any360 xdk: {} differs from the function's own code: {}: {}{}{} (first byte different: range {} "
@@ -978,6 +1454,7 @@ Mode SlowMode(uint32_t f, uint8_t* base) {
 
 void RunMixSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, any360::xdk::VectorMultiplyAdd madd,
                 any360::xdk::XAudioMixRampForm form) {
+  const Attribute attribute(original);
   constexpr uint32_t f = uint32_t(Function::kMixRamp);
   const Mode mode = SlowMode(f, base);
   any360::xdk::VmxRegisters x;
@@ -1007,6 +1484,7 @@ void RunMixSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, any360::
 }
 
 void RunConstantsSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_t cursor_offset, bool words) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(words ? Function::kDirtyWords : Function::kDirtyConstants);
   const Mode mode = SlowMode(f, base);
   const uint32_t device = ctx.r3.u32, source = ctx.r6.u32;
@@ -1051,6 +1529,7 @@ void RunConstantsSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, ui
 }
 
 void RunSetConstantsSlow(PPCContext& ctx, uint8_t* base, GuestFunction original) {
+  const Attribute attribute(original);
   constexpr uint32_t f = uint32_t(Function::kSetConstants);
   const Mode mode = SlowMode(f, base);
   const uint64_t device = ctx.r3.u64, first = ctx.r4.u64, dirty = ctx.r7.u64;
@@ -1080,8 +1559,31 @@ void RunSetConstantsSlow(PPCContext& ctx, uint8_t* base, GuestFunction original)
   RunSides(mode, s, ctx, base, original);
 }
 
+// The state natives' functions whose r3 is the device.
+static bool NamesDevice(Function function) {
+  switch (function) {
+    case Function::kD3dBlend:
+    case Function::kD3dBoolConstants:
+    case Function::kD3dIntConstants:
+    case Function::kD3dPixelConstants:
+    case Function::kD3dRenderState:
+    case Function::kD3dField:
+    case Function::kD3dSamplerFilter:
+    case Function::kD3dSetTexture:
+    case Function::kD3dSetStreamSource:
+    case Function::kD3dSetVertexDeclaration:
+    case Function::kD3dSetShader:
+    case Function::kD3dSurfaces:
+    case Function::kD3dViewport:
+      return true;
+    default:
+      return false;
+  }
+}
 void RunD3dStateSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction original, D3dStateNative native,
                      D3dStateWrites writes, bool keeps_r3) {
+  if (NamesDevice(function)) d3d::SawDevice(ctx, base, ctx.r3.u32);
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(function);
   const Mode mode = SlowMode(f, base);
   if (mode == Mode::kNative) {
@@ -1110,6 +1612,7 @@ void RunD3dStateSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFun
 }
 
 void RunFillSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_t floats) {
+  const Attribute attribute(original);
   constexpr uint32_t f = uint32_t(Function::kFill);
   const Mode mode = SlowMode(f, base);
   const uint32_t block = ctx.r3.u32;
@@ -1145,6 +1648,7 @@ void RunFillSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_
 }
 
 void RunBufferAppendSlow(PPCContext& ctx, uint8_t* base, GuestFunction original) {
+  const Attribute attribute(original);
   constexpr uint32_t f = uint32_t(Function::kD3dBufferAppend);
   const Mode mode = SlowMode(f, base);
   const uint32_t buffer = ctx.r3.u32, source = ctx.r4.u32, bytes = ctx.r5.u32;
@@ -1192,6 +1696,7 @@ void RunBufferAppendSlow(PPCContext& ctx, uint8_t* base, GuestFunction original)
 }
 
 void RunInflateFastSlow(PPCContext& ctx, uint8_t* base, GuestFunction original) {
+  const Attribute attribute(original);
   constexpr uint32_t f = uint32_t(Function::kInflateFast);
   const Mode mode = SlowMode(f, base);
   const any360::xdk::InflateFastCall call{ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32};
@@ -1240,6 +1745,7 @@ void RunInflateFastSlow(PPCContext& ctx, uint8_t* base, GuestFunction original) 
 }
 
 void RunPngFilterRowSlow(PPCContext& ctx, uint8_t* base, GuestFunction original) {
+  const Attribute attribute(original);
   constexpr uint32_t f = uint32_t(Function::kPngFilterRow);
   const Mode mode = SlowMode(f, base);
   const uint32_t info = ctx.r4.u32, row = ctx.r5.u32, prev = ctx.r6.u32, filter = ctx.r7.u32, r1 = ctx.r1.u32;
@@ -1320,6 +1826,7 @@ CrtCall CrtDirect(Function function) {
 }  // namespace
 
 void RunCrtSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction original, const void* build) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(function);
   Mode mode = SlowMode(f, base);
   const bool checked = function == Function::kWcsicmp || function == Function::kCtype ||
@@ -1406,13 +1913,16 @@ void RunCrtSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction
 
 void RunCrtMathSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction original,
                     const any360::xdk::CrtTrigBuild& trig, const any360::xdk::CrtAsinBuild& asin) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(function);
   const Mode mode = SlowMode(f, base);
   const uint32_t r1 = ctx.r1.u32;
+  const uint32_t below = function == Function::kSin ? trig.sin_quadrant : 16;  // the bytes under r1 it stores in
   const auto native = [=](PPCContext& c) {
     double result = 0;
-    const bool taken = function == Function::kSin   ? any360::xdk::CrtSin(g_memory, trig, r1, c.f1.f64, result)
-                       : function == Function::kCos ? any360::xdk::CrtCos(g_memory, trig, r1, c.f1.f64, result)
+    const any360::xdk::CrtTrigSaved saved{c.f30.u64, c.f31.u64};
+    const bool taken = function == Function::kSin   ? any360::xdk::CrtSin(g_memory, trig, r1, c.f1.f64, result, &saved)
+                       : function == Function::kCos ? any360::xdk::CrtCos(g_memory, trig, r1, c.f1.f64, result, &saved)
                                                     : any360::xdk::CrtAsin(g_memory, asin, c.f1.f64, result);
     if (taken) {
       c.f1.f64 = result;
@@ -1424,15 +1934,15 @@ void RunCrtMathSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunc
     native(ctx);
     return;
   }
-  if (mode == Mode::kOriginal || !any360::xdk::IsPlainMemory(r1 - 16, 16)) {
+  if (mode == Mode::kOriginal || !any360::xdk::IsPlainMemory(r1 - below, below)) {
     original(ctx, base);
     if (mode != Mode::kOriginal) g_declined_by[f].fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  // What either side may write: the two words below r1 (asin none); what it leaves: f1.
+  // What either side may write: the words below r1 (asin none); what it leaves: f1.
   Sides sides;
   sides.f = f;
-  sides.writes = {{r1 - 16, 16}};
+  sides.writes = {{r1 - below, below}};
   sides.work = 1;
   sides.native = native;
   sides.differs = [](const PPCContext& a, const PPCContext& b) -> const char* {
@@ -1460,6 +1970,7 @@ void XAudioI3dl2Reverb(PPCContext& ctx, uint8_t* base, GuestFunction original, a
     native(ctx, nullptr);
     return;
   }
+  const Attribute attribute(original);
   // Called by a verified I3DL2 process: what it hands over seen, then the frame as it runs here.
   if (I3dl2Handoff* const handoff = I3dl2HandoffEnter(ctx)) {
     XAudioI3dl2Reverb(ctx, base, original, build, madd);
@@ -1509,6 +2020,7 @@ void XAudioReverb(PPCContext& ctx, uint8_t* base, GuestFunction original) {
     native(ctx, nullptr);
     return;
   }
+  const Attribute attribute(original);
   // Called by a verified I3DL2 process: what it hands over seen, then the frame as it runs here.
   if (I3dl2Handoff* const handoff = I3dl2HandoffEnter(ctx)) {
     XAudioReverb(ctx, base, original);
@@ -1544,6 +2056,7 @@ void XAudioReverb(PPCContext& ctx, uint8_t* base, GuestFunction original) {
 
 void RunXAudioMixSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_t lock, uint32_t fill_step,
                       const XAudioMixImports& imports, any360::xdk::VectorMultiplyAdd madd) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(Function::kXAudioMix);
   const Mode mode = SlowMode(f, base);
   const auto native = [=, &imports](PPCContext& c) {
@@ -1639,6 +2152,7 @@ void XmaOriginalKept(PPCContext& ctx, uint8_t* base) {
 }  // namespace
 
 void RunXmaSubmitSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, any360::xdk::XAudioXmaSubmitStack stack) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(Function::kXAudioXmaSubmit);
   const Mode mode = SlowMode(f, base);
   const auto native = [=](PPCContext& c) {
@@ -1749,6 +2263,7 @@ void NoteVerified(uint32_t f, const char* differs, const std::string& call) {
                 "code: {}; different at first and the same when run again: {}",
                 verified, CountsByFunction(g_verified_by), g_different.load(), CountsByFunction(g_declined_by),
                 CountsByFunction(g_settled));
+    ReportBound(false);
   }
   if (differs && g_different.fetch_add(1, std::memory_order_relaxed) < 20) {
     REXLOG_ERROR("Any360 xdk: {} differs from the function's own code: {}: {}", kNames[f], call, differs);
@@ -1767,11 +2282,13 @@ I3dl2Handoff* I3dl2HandoffEnter(const PPCContext& ctx) {
 void I3dl2HandoffLeave(I3dl2Handoff* handoff, const PPCContext& ctx) { handoff->r3_after = ctx.r3.u64; }
 
 void RunI3dl2ProcessSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_t lock, GuestFunction reverb) {
+  const Attribute attribute(original);
   RunI3dl2ProcessWithImportsSlow(ctx, base, original, lock, reverb, kXAudioImports);
 }
 
 void RunI3dl2ProcessWithImportsSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, uint32_t lock,
                                     GuestFunction reverb, const XAudioMixImports& imports) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(Function::kXAudioI3dl2Process);
   const Mode mode = SlowMode(f, base);
   if (mode == Mode::kNative) {
@@ -1853,6 +2370,7 @@ void RunI3dl2ProcessWithImportsSlow(PPCContext& ctx, uint8_t* base, GuestFunctio
 
 void RunCrtMath2Slow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction original,
                      const any360::xdk::CrtAtan2Build& atan2, const any360::xdk::CrtPowBuild& pow) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(function);
   const Mode mode = SlowMode(f, base);
   const uint32_t r1 = ctx.r1.u32;
@@ -2031,7 +2549,68 @@ std::string DescribeBytes(const uint8_t* own, const uint8_t* replacement, uint32
   return text;
 }
 
-Counters GetCounters() { return {g_verified.load(), g_different.load(), g_source_rewritten_total.load()}; }
+Counters GetCounters() {
+  Counters c{g_verified.load(), g_different.load(), g_differed_live_total.load(), g_frozen_same_total.load(),
+             g_not_settled_total.load(), 0, 0, g_old_layouts_logged.load()};
+  std::lock_guard<std::mutex> hold(g_live.lock);
+  c.own_neither = g_live.own[2], c.native_neither = g_live.native[2];
+  return c;
+}
+
+void OldD3dLayout() {
+  g_old_layout.store(true);
+  LogOldD3dLayout();
+}
+
+void SetVerifyScratch(uint32_t at, uint32_t size) { g_test_scratch = {at, size}; }
+
+bool RegisterBound(uint32_t address, GuestFunction original, const char* handler) {
+  return RegisterBoundInHost(address, original, handler);
+}
+
+bool RegisterBoundInHost(uint32_t address, GuestFunction original, const char* handler) {
+  BoundTable& table = Bounds();
+  std::lock_guard<std::mutex> hold(table.lock);
+  const uintptr_t key = reinterpret_cast<uintptr_t>(original);
+  Bound* bound = table.Find(key);
+  if (!bound) {
+    table.entries.emplace_back(key, std::make_unique<Bound>());
+    bound = table.entries.back().second.get();
+  }
+  if (std::find(bound->addresses.begin(), bound->addresses.end(), address) == bound->addresses.end()) {
+    bound->addresses.push_back(address);
+  }
+  const std::string name = handler ? handler : "";
+  bound->counted = bound->counted && CountedByAddress(name);
+  if (bound->handler.empty()) {
+    bound->handler = name;
+  } else if (bound->handler != name && bound->handler.find(" / " + name) == std::string::npos) {
+    bound->handler += " / " + name;
+  }
+  return true;
+}
+
+std::vector<BoundCounts> GetBoundCounts() {
+  BoundTable& table = Bounds();
+  std::lock_guard<std::mutex> hold(table.lock);
+  std::vector<BoundCounts> out;
+  for (const auto& [key, bound] : table.entries) {
+    const uint32_t kind = bound->kind.load();
+    out.push_back({bound->addresses, bound->handler, kind < kFunctions ? kNames[kind] : "", bound->counted,
+                   bound->counts[kCompared].load(), bound->counts[kDifferentTally].load(),
+                   bound->counts[kNotSettledTally].load(), bound->counts[kNotCompared].load()});
+  }
+  return out;
+}
+
+void ReportVerifyByAddress() { ReportBoundAtExit(); }
+std::vector<std::string> VerifyByAddressLines(bool all) { return BoundLines(all); }
+
+void DrawUpFormUnread() {
+  if (g_draw_up_logged.load(std::memory_order_relaxed)) return;
+  g_draw_up_unread.store(true);
+  LogDrawUpFormUnread();
+}
 
 const D3dWaitSettings& D3dWait() {
   static const D3dWaitSettings settings = [] {
@@ -2057,6 +2636,7 @@ const D3dWaitSettings& D3dWait() {
 // gives that result again when both agree) with the addresses the title's call put in it; whether it asked for mip
 // memory must match the native layout's mips.
 void RunTextureSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, const D3dTextureBuild& b) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(Function::kD3dCreateTexture);
   const Mode mode = SlowMode(f, base);
   if (mode == Mode::kOriginal || (mode == Mode::kNative && !g_unchecked)) {
@@ -2100,13 +2680,14 @@ void RunTextureSlow(PPCContext& ctx, uint8_t* base, GuestFunction original, cons
 }
 
 void RunFiberSlow(Function function, PPCContext& ctx, uint8_t* base, GuestFunction original, const XapiFiberBuild& b) {
+  const Attribute attribute(original);
   const uint32_t f = uint32_t(function);
   const Mode mode = SlowMode(f, base);
   const bool create = function == Function::kCreateFiber;
   const auto native = [&](PPCContext& c) {
     return create ? fiber::CreateFiber(c, base, b) : fiber::ConvertThreadToFiber(c, base, b);
   };
-  if (mode == Mode::kOriginal || (mode == Mode::kNative && !g_unchecked)) {
+  if (mode == Mode::kOriginal) {
     original(ctx, base);
     return;
   }

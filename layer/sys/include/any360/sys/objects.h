@@ -41,6 +41,11 @@ constexpr uint32_t kEventSize = 16;
 constexpr uint32_t kSemaphoreLimit = 16, kSemaphoreSize = 20;
 constexpr uint32_t kMutantOwner = 24, kMutantAbandoned = 28, kMutantSize = 32;
 constexpr uint32_t kTimerDueTime = 16, kTimerPeriod = 36, kTimerSize = 40;
+// The next due time of a periodic timer that was due at `due` and is seen at `now` (no earlier): the first whole number
+// of periods after `due` that is later than `now`. All in 100 ns units.
+constexpr uint64_t NextTimerDue(uint64_t due, uint64_t period, uint64_t now) {
+  return due + ((now - due) / period + 1) * period;
+}
 constexpr uint32_t kWaitAll = 0, kWaitAny = 1;
 
 // The guest clock: 100 ns units since 1601-01-01 (FILETIME), from the host clock.
@@ -64,7 +69,9 @@ class ObjectManager {
   void InitializeSemaphore(Guest g, uint32_t semaphore, uint32_t count, uint32_t limit);
   // The previous count, or kStatusSemaphoreLimitExceeded in `status` when the release would pass the limit.
   uint32_t ReleaseSemaphore(Guest g, uint32_t semaphore, uint32_t adjustment, uint32_t& status);
-  // Timers: a due time that is negative is relative (100 ns), positive absolute (system time); `period` in ms re-arms.
+  // Timers: a due time that is negative is relative (100 ns), positive absolute (system time); `period` in ms re-arms:
+  // every period from the first due time, however late each expiry is noticed (one passed whole is skipped); from the call
+  // when that due time is already past.
   // SetTimer returns whether the timer was already armed; expiry is noticed when the objects are polled (waits, Poll).
   void InitializeTimer(Guest g, uint32_t timer, uint32_t type, uint32_t process_type);
   uint32_t SetTimer(Guest g, uint32_t timer, int64_t due_time, uint32_t period_ms);
@@ -112,6 +119,10 @@ class ObjectManager {
   // (a system time) until then; zero, or an absolute time already past, does not wait. Returns STATUS_SUCCESS when the object was (or became) signalled and consumed, STATUS_TIMEOUT otherwise. An
   // alertable wait ends with STATUS_USER_APC once a user APC is queued on the thread (the caller delivers it).
   uint32_t WaitForObject(Guest g, uint32_t object, uint32_t thread, const int64_t* timeout, bool alertable = false);
+  // A critical section's waiter: counted in `lock_count` and listed on the section's event `cs` in one step, so a
+  // SetEvent made for a counted waiter always finds one to give the section to. Returns with the section: it was free
+  // (the count was -1), or a signal gave it. The first waiter looks for that signal for `spin` before it sleeps.
+  void WaitForSection(Guest g, uint32_t cs, uint32_t thread, std::atomic<int32_t>& lock_count, std::chrono::nanoseconds spin);
   uint32_t WaitForHandle(Guest g, uint32_t handle, uint32_t thread, const int64_t* timeout, bool alertable = false);
   // Several objects: wait-any returns the index of the object taken, wait-all 0; STATUS_TIMEOUT otherwise.
   uint32_t WaitForObjects(Guest g, uint32_t count, const uint32_t* objects, uint32_t wait_type, uint32_t thread,
@@ -257,7 +268,7 @@ class ObjectManager {
     bool alertable = false;
     const uint32_t* objects = nullptr;
     uint32_t count = 0, wait_type = 0, thread = 0;
-    int32_t released = -1;  // the index the wait ended with
+    std::atomic<int32_t> released{-1};  // the index the wait ended with; read without the lock by a waiter that spins
     uint64_t order = 0;     // smaller: waiting for longer
   };
   std::unordered_multimap<uint32_t, Waiter*> waiters_;  // object -> the waits on it

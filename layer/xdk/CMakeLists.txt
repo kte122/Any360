@@ -84,10 +84,10 @@ target_compile_options(xdk_crt_bench PRIVATE -Wall -Wextra)
 # xdk_crt_limit_bench <image.bin> [repeats]: the C runtime's natives against a title's recompiled functions (models
 # made by tools/crt_reference_models.py into the build folder) and against the host's call and bandwidth floors.
 # Crackdown's (xdk_crt_limit_bench) has most of them; another title's (xdk_crt_limit_bench_<title>) has the builds
-# Crackdown does not have, or (Fable II) the title's own copies of the functions it is to bind.
+# Crackdown does not have, or the title's own copies of the functions it is to bind.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 foreach(XDK_CRT_REF_TITLE crackdown mirrorsedge simpsons codbo fable2 forza2 svr2009 gta4 farcry3 splitsecond
-        burnoutparadise sonic06 tdu)
+        burnoutparadise sonic06 nfsmw tdu)
   set(XDK_CRT_REF_PIPELINE ${CMAKE_CURRENT_SOURCE_DIR}/../../titles/${XDK_CRT_REF_TITLE}/pipeline.json)
   if(NOT EXISTS ${XDK_CRT_REF_PIPELINE})
     set(XDK_CRT_REF_PIPELINE ${CMAKE_CURRENT_SOURCE_DIR}/../../titles/${XDK_CRT_REF_TITLE}/progress.json)
@@ -164,6 +164,89 @@ foreach(XDK_CRT_REF_TITLE crackdown mirrorsedge simpsons codbo fable2 forza2 svr
     endforeach()
     add_test(NAME xdk_xaudio_mix_original_tests COMMAND xdk_xaudio_mix_original_tests)
   endif()
+endforeach()
+# Every C runtime, XAPI and XAudio fill address a title binds against the title's own recompiled function
+# (xdk_own_code_tests_<title>): the rows and the models are tools/own_code_checks.py's, from what tools/xdk_crt.py
+# recognises, the port's bind lines and titles/<title>/own_code.json. <title>_control runs changed natives, which must
+# be reported.
+foreach(_title crackdown mirrorsedge simpsons codbo fable2 forza2 svr2009 gta4 farcry3 splitsecond burnoutparadise
+        sonic06 nfsmw tdu)
+  set(_json "")
+  set(_config "")
+  foreach(_name pipeline.json progress.json)
+    set(_path ${CMAKE_CURRENT_SOURCE_DIR}/../../titles/${_title}/${_name})
+    if(_json STREQUAL "" AND EXISTS ${_path})
+      file(READ ${_path} _json)
+      set(_config ${_path})
+    endif()
+  endforeach()
+  if(NOT Python3_Interpreter_FOUND OR _json STREQUAL "")
+    message(STATUS "xdk_own_code_tests_${_title}: skipped, no Python or no configuration of the title")
+    continue()
+  endif()
+  set(_folders "")
+  string(JSON _type ERROR_VARIABLE _none TYPE "${_json}" generated)
+  if(_type STREQUAL "ARRAY")
+    string(JSON _count LENGTH "${_json}" generated)
+    math(EXPR _last "${_count} - 1")
+    foreach(_index RANGE ${_last})
+      string(JSON _folder GET "${_json}" generated ${_index})
+      list(APPEND _folders ${_folder})
+    endforeach()
+  elseif(_type STREQUAL "STRING")
+    string(JSON _folders GET "${_json}" generated)
+  endif()
+  set(_sources "")
+  foreach(_folder ${_folders})
+    file(GLOB _more CONFIGURE_DEPENDS ${_folder}/*_recomp.*.cpp)
+    list(APPEND _sources ${_more})
+  endforeach()
+  if(NOT _sources)
+    message(STATUS "xdk_own_code_tests_${_title}: skipped, no generated code on this machine")
+    continue()
+  endif()
+  list(GET _folders 0 _first)
+  string(JSON _image ERROR_VARIABLE _none GET "${_json}" image)
+  if(_none)
+    set(_image ${_first}/../../out/image/default_image.bin)
+  endif()
+  if(NOT EXISTS ${_image})
+    message(STATUS "xdk_own_code_tests_${_title}: skipped, no image on this machine")
+    continue()
+  endif()
+  set(_port "")
+  string(JSON _type ERROR_VARIABLE _none TYPE "${_json}" port_src)
+  if(_type STREQUAL "ARRAY")
+    string(JSON _count LENGTH "${_json}" port_src)
+    math(EXPR _last "${_count} - 1")
+    foreach(_index RANGE ${_last})
+      string(JSON _folder GET "${_json}" port_src ${_index})
+      file(GLOB_RECURSE _more CONFIGURE_DEPENDS ${_folder}/*.cpp ${_folder}/*.cc ${_folder}/*.h ${_folder}/*.hpp ${_folder}/*.inc)
+      list(APPEND _port ${_more})
+    endforeach()
+  endif()
+  file(GLOB _lists CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../../titles/${_title}/own_code.json
+       ${CMAKE_CURRENT_SOURCE_DIR}/../../titles/${_title}/crt_names.json)
+  set(_out ${CMAKE_CURRENT_BINARY_DIR}/own_code_${_title})
+  set(_target xdk_own_code_tests_${_title})
+  add_custom_command(
+    OUTPUT ${_out}/own_code_models.h ${_out}/own_code_rows.h
+    COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/own_code_checks.py ${_title} ${_out}
+    DEPENDS ${CMAKE_CURRENT_LIST_FILE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/own_code_checks.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/own_code_unreached.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/r3_reading.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/crt_reference_models.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ppc_model.py ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/xdk_crt.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/xdk_crt_signatures.json ${CMAKE_CURRENT_SOURCE_DIR}/../../db/xdk.json
+            ${_config} ${_lists} ${_port} ${_sources} ${_image}
+    VERBATIM)
+  add_executable(${_target} tests/xdk_own_code_tests.cpp ${_out}/own_code_models.h ${_out}/own_code_rows.h)
+  target_include_directories(${_target} PRIVATE ${_out})
+  target_link_libraries(${_target} PRIVATE any360_xdk)
+  target_compile_options(${_target} PRIVATE -msse4.1 -Wall -Wextra -Wno-unused-label -Wno-unused-variable
+                         -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-function)
+  add_test(NAME ${_target} COMMAND ${_target})
+  add_test(NAME ${_target}_control COMMAND ${_target} control)
 endforeach()
 # memcpy's build with the 4-byte head and the 12-byte tail against the native, through the ABI on the title's own
 # recompiled function (xdk_memcpy_builds_tests_<title>, built where the title's generated code is): title, address.
@@ -494,6 +577,45 @@ foreach(_build ${XDK_XMEM_BUILDS})
                          -Wno-deprecated-declarations)
   add_test(NAME ${_target} COMMAND ${_target} ${_image})
 endforeach()
+# D3D_TextureLevelBytes and its format block function of every module on this machine against the natives
+# (xdk_d3d_level_builds_tests), the form of each read from its code (tools/d3d_level_bytes.py).
+if(Python3_Interpreter_FOUND)
+  set(_level_inputs)
+  file(GLOB _level_titles LIST_DIRECTORIES true ${CMAKE_CURRENT_SOURCE_DIR}/../../titles/*)
+  foreach(_t_dir ${_level_titles})
+    get_filename_component(_t ${_t_dir} NAME)
+    foreach(_index RANGE 7)
+      any360_xaudio_title_paths(${_t} _generated _image ${_index})
+      if(_generated STREQUAL "" OR NOT EXISTS "${_generated}")
+        break()
+      endif()
+      file(GLOB _sources CONFIGURE_DEPENDS ${_generated}/*_recomp.*.cpp)
+      list(APPEND _level_inputs ${_sources})
+    endforeach()
+    foreach(_config pipeline.json progress.json)
+      if(EXISTS ${_t_dir}/${_config})
+        list(APPEND _level_inputs ${_t_dir}/${_config})
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES _level_inputs)
+  set(_out ${CMAKE_CURRENT_BINARY_DIR}/d3d_level_models)
+  set(_tools ${CMAKE_CURRENT_SOURCE_DIR}/../../tools)
+  add_custom_command(
+    OUTPUT ${_out}/d3d_level_models.h
+    COMMAND Python3::Interpreter -I ${_tools}/d3d_level_bytes.py --models ${_out}
+    DEPENDS ${_tools}/d3d_level_bytes.py ${_tools}/d3d_texture_models.py ${_tools}/d3d_textures.py
+            ${_tools}/xaudio_bindings.py ${_tools}/ppc_model.py ${_level_inputs}
+    COMMENT "The titles' D3D_TextureLevelBytes models (tools/d3d_level_bytes.py)" VERBATIM)
+  add_executable(xdk_d3d_level_builds_tests tests/xdk_d3d_level_builds_tests.cpp ${_out}/d3d_level_models.h)
+  target_include_directories(xdk_d3d_level_builds_tests PRIVATE ${_out})
+  target_link_libraries(xdk_d3d_level_builds_tests PRIVATE any360_xdk)
+  target_compile_options(xdk_d3d_level_builds_tests PRIVATE -Wall -Wextra -Wno-unused-label -Wno-unused-variable
+                         -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-function)
+  add_test(NAME xdk_d3d_level_builds_tests COMMAND xdk_d3d_level_builds_tests)
+  add_test(NAME tools_d3d_level_bytes_tests
+           COMMAND Python3::Interpreter -I ${_tools}/test_d3d_level_bytes.py)
+endif()
 if(Python3_Interpreter_FOUND)
   add_test(NAME tools_xaudio_bindings_tests
            COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test_xaudio_bindings.py --titles)

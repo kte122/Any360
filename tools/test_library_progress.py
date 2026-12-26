@@ -237,6 +237,52 @@ def test_published_tree():
               'a ref that is not here gives no tree')
 
 
+def test_compiled_code():
+    import inventory
+    import subprocess
+    import tempfile
+    from compiled_code import compiled, undefined_macros
+
+    def left(text):
+        return ''.join(line for line in compiled(text, {'NEVER'}).split('\n') if not line.startswith('#'))
+    for text, kept in (('#ifdef NEVER\na\n#else\nb\n#endif\nc', 'bc'), ('#if defined(NEVER) // x\na\n#endif\nb', 'b'),
+                       ('#ifndef NEVER\na\n#else\nb\n#endif', 'a'), ('#if 0\na\n#elif PORT\nb\n#else\nc\n#endif', 'bc'),
+                       ('#if PORT\na\n#else\nb\n#endif', 'ab'), ('#if defined(NEVER) && PORT\na\n#endif\nb', 'b'),
+                       ('#if defined(NEVER) || PORT\na\n#endif', 'a'), ('#if (NEVER + 1) > 0\na\n#endif', 'a'),
+                       ('#if NEVER\n#if PORT\na\n#else\nb\n#endif\nc\n#endif\nd', 'd')):
+        check(left(text) == kept, f'compiled code of {text!r}: {left(text)}')
+    check(compiled('#if 0\r\nab\r\n#endif\r\n', set()) == '#if 0\r\n\r\n#endif\r\n', 'the line endings are kept')
+    text = ('#define HERE 1\n#ifdef HERE\n#endif\n#if defined(NEVER)\nPORT_BIND(82000100, A)\n#endif\n#if BY_CMAKE\n'
+            'PORT_BIND(82000200, B)\n#endif\n#ifdef _WIN32\nPORT_BIND(82000300, C)\n#endif\n')
+    with tempfile.TemporaryDirectory(dir=ROOT / 'tools') as tmp:
+        repo = Path(tmp)
+        run = lambda *a: subprocess.run(['git', '-C', str(repo), *a], capture_output=True, check=True)  # noqa: E731
+        run('init', '-q', '-b', 'main')
+        (repo / 'src').mkdir()
+        (repo / 'src' / 'a.cpp').write_text(text, encoding='utf-8')
+        (repo / 'notes.md').write_text('NEVER is never compiled in\n', encoding='utf-8')
+        (repo / 'CMakeLists.txt').write_text('target_compile_definitions(t PRIVATE BY_CMAKE=1)\n', encoding='utf-8')
+        run('add', '-A')
+        run('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'published')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        check(undefined_macros([text], repo / 'src', 'origin/main') == {'NEVER'} == undefined_macros([text], repo / 'src'),
+              'a macro defined nowhere, at a commit and on disk')
+        tree = lp.published({'port_src': [str(repo / 'src')]})
+        check(set(inventory.bindings_in(tree['src'])) == {0x82000200, 0x82000300}, 'a bind never compiled in is not read')
+    check(undefined_macros([text], ROOT / 'no such folder') == set(), 'nothing is left out when git cannot say')
+
+
+def test_unproven():
+    unproven = [{'address': '0x82000000', 'name': 'strchr', 'reason': 'not called'}]
+    snapshot = {'_comment': 'c', 'titles': {'t': {'date': 'd', 'repo': 'r', 'counts': {}, 'middleware': {},
+                                                  'unproven': unproven, 'bound': [], 'pending': []}}}
+    check(json.loads(lp.dump_snapshot(snapshot))['titles']['t']['unproven'] == unproven,
+          'a title\'s unproven binds are kept in the snapshot')
+    check(lp.crt_handler_flags('ANY360_XDK_CRT_BUILD_HANDLER(CrtA, kA, x::ABuild, crt::A(ctx, *build),\n'
+                               '                             false)\nANY360_XDK_CRT_HANDLER(CrtB, kB, crt::B, true)\n')
+          == {'CrtA': False, 'CrtB': True}, 'both CRT handler macros give their checked flag')
+
+
 def main():
     test_proof_rule()
     test_categories()
@@ -244,7 +290,9 @@ def main():
     test_perf_variants()
     test_bind_forms()
     test_pending_forms()
+    test_unproven()
     test_published_tree()
+    test_compiled_code()
     test_database()
     print('library_progress tests: ' + ('FAILED' if FAILURES else 'passed'))
     return 1 if FAILURES else 0

@@ -235,6 +235,9 @@ try {
     if ($LASTEXITCODE) { throw "gfx_render_tests failed ($LASTEXITCODE)" }
     & (Join-Path $BuildDir 'gfx/gfx_replay.exe') $capture | Out-Host
     if ($LASTEXITCODE) { throw "gfx_replay failed ($LASTEXITCODE)" }
+    # The slow frames' causes over the same capture, a frame held up on purpose for each.
+    & (Join-Path $BuildDir 'gfx/gfx_slow_frames_hook_tests.exe') $capture | Select-String 'checks,|\.cpp:[0-9]+:|skipped' | Out-Host
+    if ($LASTEXITCODE) { throw "gfx_slow_frames_hook_tests failed ($LASTEXITCODE)" }
     # Two replays of each capture give the same frames on each GPU asked for (gfx_replay_determinism): the synthetic
     # capture above, and the title captures in ANY360_REPLAY_CAPTURES when it is set (never committed: title data).
     $env:ANY360_REPLAY_GPUS = (@($Gpus | Where-Object { $_ }) -join ';')
@@ -253,7 +256,7 @@ try {
         $env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
         try {
             foreach ($gpu in $Gpus) {
-                foreach ($test in @('gfx_vulkan_tests', 'gfx_render_tests', 'gfx_bind_bench', 'gfx_submit_tests', 'gfx_draw_bench', 'gfx_resource_tests', 'gfx_overlay_tests', 'gfx_texture_watch_tests', 'gfx_present_queue_tests', 'gfx_fsr_tests') | Where-Object { Test-Path (Join-Path $BuildDir "gfx/$_.exe") }) {
+                foreach ($test in @('gfx_vulkan_tests', 'gfx_render_tests', 'gfx_bind_bench', 'gfx_submit_tests', 'gfx_draw_bench', 'gfx_resolve_bench', 'gfx_resource_tests', 'gfx_overlay_tests', 'gfx_texture_watch_tests', 'gfx_present_queue_tests', 'gfx_fsr_tests') | Where-Object { Test-Path (Join-Path $BuildDir "gfx/$_.exe") }) {
                     $suiteCovered += $test
                     $test_args = @(); if ($gpu) { $test_args += $gpu }
                     # gfx_render_tests and gfx_submit_tests under synchronization validation too: a missing barrier is reported every time
@@ -379,6 +382,7 @@ try {
     Invoke-PythonTest 'test_inventory_modules.py' 'tools_inventory_modules_tests'
     # Any360's version: VERSION + one number a commit (tools/any360_version.py).
     Invoke-PythonTest 'test_any360_version.py' 'tools_any360_version_tests'
+    Invoke-PythonTest 'test_push.py' 'tools_push_tests'
     # The perf index's limit labels: stub originals, slower rows, stated differences, the limit factor (tools/perf_index.py).
     Invoke-PythonTest 'test_perf_index.py' 'tools_perf_index_tests'
     # The D3D layout mapper on each title: a fresh run keeps every committed field and value (tools/d3d_layout_map.py).
@@ -390,6 +394,14 @@ try {
     Invoke-PythonTest 'test_coverage_blockers.py' 'tools_coverage_blockers_tests'
     # The library functions in the database: identity, the matched step and its copy filter (tools/library_inventory.py).
     Invoke-PythonTest 'test_library_inventory.py' 'tools_library_inventory_tests'
+    # The proofs of the natives in the titles: their shape and what makes one (db/native_proofs.json).
+    Invoke-PythonTest 'test_native_proofs.py' 'tools_native_proofs_tests'
+    # The C runtime names of the titles: their form, and a function of the title at each address (titles/<title>/crt_names.json).
+    Invoke-PythonTest 'test_crt_names.py' 'tools_crt_names_tests'
+    # Data commits put on a main that moved: the source files merged entry by entry (tools/push_data.py).
+    Invoke-PythonTest 'test_push_data.py' 'tools_push_data_tests'
+    # The catalogue of the natives a game can use: every handler in it, bind lines that exist, files up to date.
+    Invoke-PythonTest 'test_native_catalogue.py' 'tools_native_catalogue_tests'
     # CTest's tests none of the above runs by name.
     $rest = Get-SuiteUncoveredTests $suiteRegistered $suiteCovered $suitePrefixes
     if ($rest.Count) {

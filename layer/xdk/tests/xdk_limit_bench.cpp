@@ -28,6 +28,13 @@ namespace {
 namespace xdk = any360::xdk;
 namespace ref = any360::xdk::reference::fields;
 
+// The setters' plans for the bench's layout, prepared once as the host prepares them.
+template <class Needs>
+inline const xdk::detail::SetterPlan kPlan = Needs::Plan(xdk::D3dLayout{});
+struct Prepared {
+  template <class Needs>
+  static const xdk::detail::SetterPlan& Of(const xdk::D3dLayout&) { return kPlan<Needs>; }
+};
 using Call = bool (*)(const xdk::Memory&, const xdk::D3dLayout&, uint64_t, uint64_t, uint64_t, uint64_t&);
 
 template <const xdk::D3dField& F>
@@ -36,7 +43,7 @@ bool CallField(const xdk::Memory& m, const xdk::D3dLayout& l, uint64_t r3, uint6
     return xdk::D3dGetField<F>(m, l, uint32_t(r3), r4, out);
   } else {
     out = r3;
-    return xdk::D3dSetField<F>(m, l, uint32_t(r3), r4, r5);
+    return xdk::D3dSetField<F, Prepared>(m, l, uint32_t(r3), r4, r5);
   }
 }
 
@@ -165,11 +172,11 @@ double BestNs(int repeats, int calls, F&& f) {
   return best;
 }
 
-// XAudio's fill (xaudio.h): 256 to 4096 floats of a block's value. Bound: its bytes over the host's measured store
+// XAudio's fill (xaudio.h): 128 to 16384 floats of a block's value. Bound: its bytes over the host's measured store
 // bandwidth, or the call floor.
 void FillRows(int repeats, xdk::Memory& memory, double floor) {
   constexpr uint32_t kBlock = 0x40000;
-  for (uint32_t floats : {256u, 512u, 1024u, 2048u, 4096u}) {
+  for (uint32_t floats : {128u, 256u, 512u, 1024u, 2048u, 4096u, 16384u}) {
     const uint32_t bytes = 8 + 4 * floats;
     const int calls = int((64u << 20) / bytes);
     uint32_t bits = 0;

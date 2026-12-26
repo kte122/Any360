@@ -33,6 +33,20 @@ function(_any360_add_binding target out module)
   endif()
 endfunction()
 include(cmake/xaudio_vmaddfp_check.cmake)
+# The title's own sources of `target`, for the tools below: a function they bind or define themselves is left to them (no
+# symbol defined twice), with a line in the build's log. `list` gets the file naming them (written once a target),
+# `sources` the same as an expression to depend on; the generated code and the files these functions write are not in it.
+function(_any360_own_sources target list sources)
+  set(_own "$<FILTER:$<FILTER:$<TARGET_PROPERTY:${target},SOURCES>,INCLUDE,\\.(c|cc|cpp|cxx|h|hpp|inl)$>,EXCLUDE,(/${target}_(xdk_crt|xapi_fibers|d3d_textures|d3d_gpu_wait)\\.cpp|_recomp\\.[0-9]+\\.cpp)$>")
+  get_target_property(_list ${target} ANY360_OWN_SOURCES_LIST)
+  if(NOT _list)
+    set(_list "${CMAKE_CURRENT_BINARY_DIR}/${target}_own_sources.txt")
+    file(GENERATE OUTPUT "${_list}" CONTENT "$<JOIN:${_own},\n>\n")
+    set_target_properties(${target} PROPERTIES ANY360_OWN_SOURCES_LIST "${_list}")
+  endif()
+  set(${list} "${_list}" PARENT_SCOPE)
+  set(${sources} "${_own}" PARENT_SCOPE)
+endfunction()
 # any360_bind_xapi_fibers(<title target> <title's generated folder> [MODULE]): XAPI's fiber functions found in the
 # title's generated code (tools/xapi_fibers.py) and bound on Any360's guest fibers (any360/host/guest_fibers.h), the
 # bindings written at build time into <target>_xapi_fibers.cpp. A title with no fibers gets no binding.
@@ -42,13 +56,16 @@ function(any360_bind_xapi_fibers target generated)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/${target}_xapi_fibers.cpp")
   file(GLOB _sources CONFIGURE_DEPENDS "${generated}/*.cpp")
+  _any360_own_sources(${target} _list _own)
   add_custom_command(OUTPUT "${_out}"
     COMMAND Python3::Interpreter -I "${ANY360_XAPI_FIBERS_TOOL}" --generated "${generated}" --out "${_out}"
             --json "${CMAKE_CURRENT_BINARY_DIR}/${target}_xapi_fibers.json"
-    DEPENDS "${ANY360_XAPI_FIBERS_TOOL}" ${_sources}
+            --sources "${_list}" --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS "${ANY360_XAPI_FIBERS_TOOL}" "${ANY360_XDK_CRT_TOOL}" "${ANY360_XDK_D3D_WAIT_TOOL}" ${_sources} "${_list}"
+            "${_own}"
     COMMENT "XAPI fibers of ${target} (tools/xapi_fibers.py)" VERBATIM)
   _any360_add_binding(${target} "${_out}" "${ARG_MODULE}")
-  any360_check_xaudio_binds(${target} "${generated}")
+  any360_check_binds(${target} "${generated}")
 endfunction()
 # any360_bind_d3d_textures(<title target> <title's generated folder> [MODULE]): D3DDevice_CreateTexture found in the
 # title's generated code (tools/d3d_textures.py) and bound on Any360's native (any360/host/xdk_natives.h D3dCreateTexture),
@@ -59,13 +76,16 @@ function(any360_bind_d3d_textures target generated)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/${target}_d3d_textures.cpp")
   file(GLOB _sources CONFIGURE_DEPENDS "${generated}/*.cpp")
+  _any360_own_sources(${target} _list _own)
   add_custom_command(OUTPUT "${_out}"
     COMMAND Python3::Interpreter -I "${ANY360_D3D_TEXTURES_TOOL}" --generated "${generated}" --out "${_out}"
             --json "${CMAKE_CURRENT_BINARY_DIR}/${target}_d3d_textures.json"
-    DEPENDS "${ANY360_D3D_TEXTURES_TOOL}" ${_sources}
+            --sources "${_list}" --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS "${ANY360_D3D_TEXTURES_TOOL}" "${ANY360_XDK_CRT_TOOL}" "${ANY360_XDK_D3D_WAIT_TOOL}" ${_sources} "${_list}"
+            "${_own}"
     COMMENT "D3D CreateTexture of ${target} (tools/d3d_textures.py)" VERBATIM)
   _any360_add_binding(${target} "${_out}" "${ARG_MODULE}")
-  any360_check_xaudio_binds(${target} "${generated}")
+  any360_check_binds(${target} "${generated}")
 endfunction()
 # any360_bind_xdk_crt(<title target> <title's generated folder> [MODULE] [<addresses left out>]): the C runtime
 # functions Any360 has natives for, found in the title's generated code by their instructions (tools/xdk_crt.py), bound at
@@ -85,19 +105,19 @@ function(any360_bind_xdk_crt target generated)
     set(_module --module)
   endif()
   file(GLOB _sources CONFIGURE_DEPENDS "${generated}/*.cpp")
-  # The title's own sources: a function they bind themselves is left out (no symbol defined twice).
-  set(_own "$<FILTER:$<FILTER:$<TARGET_PROPERTY:${target},SOURCES>,INCLUDE,\\.(c|cc|cpp|cxx|h|hpp|inl)$>,EXCLUDE,(_xdk_crt\\.cpp|_recomp\\.[0-9]+\\.cpp)$>")
-  set(_list "${CMAKE_CURRENT_BINARY_DIR}/${target}_xdk_crt_sources.txt")
-  file(GENERATE OUTPUT "${_list}" CONTENT "$<JOIN:${_own},\n>\n")
+  _any360_own_sources(${target} _list _own)
   add_custom_command(OUTPUT "${_out}"
     COMMAND Python3::Interpreter -I "${ANY360_XDK_CRT_TOOL}" --generated "${generated}" --out "${_out}"
             --json "${CMAKE_CURRENT_BINARY_DIR}/${target}_xdk_crt.json" "--except=${_except}"
             --sources "${_list}" --source-dir "${CMAKE_CURRENT_SOURCE_DIR}" ${_module}
-    DEPENDS "${ANY360_XDK_CRT_TOOL}" "${ANY360_XDK_CRT_SIGNATURES}" ${_sources} "${_list}" "${_own}"
+    DEPENDS "${ANY360_XDK_CRT_TOOL}" "${ANY360_XDK_D3D_WAIT_TOOL}" "${ANY360_XDK_CRT_SIGNATURES}" ${_sources} "${_list}"
+            "${_own}"
     COMMENT "C runtime natives of ${target} (tools/xdk_crt.py)" VERBATIM)
   _any360_add_binding(${target} "${_out}" "${ARG_MODULE}")
-  any360_check_xaudio_binds(${target} "${generated}")
+  any360_check_binds(${target} "${generated}")
 endfunction()
+# any360_d3d_layout(<target> <title> <generated folder>): the title's D3D layout (d3d_layout.h), made by its build.
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/any360_d3d_layout.cmake")
 # any360_bind_d3d_gpu_wait(<target> <generated folder> MODULE [EXCEPT <address>...]): a guest DLL module's copy of the
 # D3D runtime's GPU wait step, found in the module's generated code by its instructions (tools/xdk_d3d_wait.py) and
 # bound on D3dGpuWaitStep (any360_bind_module_targets first), written at build time into <target>_d3d_gpu_wait.cpp. The
@@ -114,13 +134,15 @@ function(any360_bind_d3d_gpu_wait target generated)
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/${target}_d3d_gpu_wait.cpp")
   string(REPLACE ";" "," _except "${ARG_EXCEPT}")
   file(GLOB _sources CONFIGURE_DEPENDS "${generated}/*.cpp")
+  _any360_own_sources(${target} _list _own)
   add_custom_command(OUTPUT "${_out}"
     COMMAND Python3::Interpreter -I "${ANY360_XDK_D3D_WAIT_TOOL}" --generated "${generated}" --out "${_out}"
             --json "${CMAKE_CURRENT_BINARY_DIR}/${target}_d3d_gpu_wait.json" "--except=${_except}" --module
-    DEPENDS "${ANY360_XDK_D3D_WAIT_TOOL}" ${_sources}
+            --sources "${_list}" --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS "${ANY360_XDK_D3D_WAIT_TOOL}" "${ANY360_XDK_CRT_TOOL}" ${_sources} "${_list}" "${_own}"
     COMMENT "D3D GPU wait step of ${target} (tools/xdk_d3d_wait.py)" VERBATIM)
   _any360_add_binding(${target} "${_out}" TRUE)
-  any360_check_xaudio_binds(${target} "${generated}")
+  any360_check_binds(${target} "${generated}")
 endfunction()
 # The renderer stays private: its vendored headers (fmt among them) must not reach the title's sources.
 target_link_libraries(any360_host_rexglue PUBLIC any360_sys_ppc any360_host_diagnostics any360_gfx PRIVATE any360_gfx_vulkan)
@@ -401,6 +423,65 @@ if(WIN32)
                            "${ANY360_REFERENCE_SDK}/bin/${_dll}" "$<TARGET_FILE_DIR:host_xapi_fiber_create_tests>")
     endforeach()
     add_test(NAME host_xapi_fiber_create_tests COMMAND host_xapi_fiber_create_tests)
+    # XAPI's SwitchToFiber, DeleteFiber and ConvertFiberToThread bindings against the titles' own functions.
+    set(_fiber_switch_out "${CMAKE_CURRENT_BINARY_DIR}/xapi_fiber_switch_models")
+    add_custom_command(OUTPUT "${_fiber_switch_out}/xapi_fiber_switch_models.h"
+      COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/xapi_fiber_models.py" --switch
+              "${_fiber_switch_out}" ${_fiber_titles}
+      COMMAND ${CMAKE_COMMAND} -E touch "${_fiber_switch_out}/xapi_fiber_switch_models.h"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/xapi_fiber_models.py" "${ANY360_XAPI_FIBERS_TOOL}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/ppc_model.py" ${_fiber_inputs}
+      COMMENT "The titles' SwitchToFiber models (tools/xapi_fiber_models.py)" VERBATIM)
+    add_executable(host_xapi_fiber_switch_tests tests/host_xapi_fiber_switch_tests.cpp
+                   "${_fiber_switch_out}/xapi_fiber_switch_models.h")
+    target_include_directories(host_xapi_fiber_switch_tests PRIVATE "${_fiber_switch_out}")
+    target_link_libraries(host_xapi_fiber_switch_tests PRIVATE any360_host_rexglue "${ANY360_REFERENCE_SDK}/lib/rexruntimerd.lib"
+                          "${ANY360_REFERENCE_SDK}/lib/spdlogrd.lib" "${ANY360_REFERENCE_SDK}/lib/fmtrd.lib")
+    target_compile_options(host_xapi_fiber_switch_tests PRIVATE -Wall -Wextra -Wno-unused-label -Wno-unused-variable
+                           -Wno-unused-but-set-variable -Wno-unused-parameter)
+    foreach(_dll rexruntimerd.dll TracyClientrd.dll)
+        add_custom_command(TARGET host_xapi_fiber_switch_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                           "${ANY360_REFERENCE_SDK}/bin/${_dll}" "$<TARGET_FILE_DIR:host_xapi_fiber_switch_tests>")
+    endforeach()
+    add_test(NAME host_xapi_fiber_switch_tests COMMAND host_xapi_fiber_switch_tests)
+    # The XMem decompression context's bindings against the titles' own functions, the allocator a recording stand-in: the
+    # title, XMemCreateDecompressionContext, XMemDestroyDecompressionContext, then its allocator and its free (0x...).
+set(HOST_XMEM_CONTEXT_BUILDS "gta4 829A4490 829A4440 0x8218BF20 0x8218C018")
+    foreach(_build ${HOST_XMEM_CONTEXT_BUILDS})
+      separate_arguments(_build)
+      list(GET _build 0 _t)
+      list(GET _build 1 _create)
+      list(GET _build 2 _destroy)
+      list(GET _build 3 _alloc)
+      list(GET _build 4 _free)
+      file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../../titles/${_t}/pipeline.json" _pipeline)
+      string(JSON _generated ERROR_VARIABLE _no_generated GET "${_pipeline}" generated)
+      if(_no_generated OR NOT EXISTS "${_generated}")
+        message(STATUS "host_xmem_context_tests_${_t}: skipped, no generated code of ${_t} on this machine")
+        continue()
+      endif()
+      file(GLOB _sources CONFIGURE_DEPENDS "${_generated}/*_recomp.*.cpp")
+      set(_out "${CMAKE_CURRENT_BINARY_DIR}/xmem_context_models/${_t}")
+      file(MAKE_DIRECTORY "${_out}")
+      add_custom_command(OUTPUT "${_out}/xmem_context_model.h"
+        COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/ppc_model.py" --external ${_alloc}
+                --external ${_free} "${_generated}" xmem_context "${_out}/xmem_context_model.h" ${_create} ${_destroy}
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/ppc_model.py" ${_sources}
+        COMMENT "${_t}'s XMem decompression context models (tools/ppc_model.py)" VERBATIM)
+      add_executable(host_xmem_context_tests_${_t} tests/host_xmem_context_tests.cpp "${_out}/xmem_context_model.h")
+      target_include_directories(host_xmem_context_tests_${_t} PRIVATE "${_out}")
+      target_compile_definitions(host_xmem_context_tests_${_t} PRIVATE ANY360_XMEM_CREATE=sub_${_create}
+                                 ANY360_XMEM_DESTROY=sub_${_destroy} ANY360_XMEM_ALLOC=${_alloc}u ANY360_XMEM_FREE=${_free}u)
+      target_link_libraries(host_xmem_context_tests_${_t} PRIVATE any360_host_rexglue "${ANY360_REFERENCE_SDK}/lib/rexruntimerd.lib"
+                            "${ANY360_REFERENCE_SDK}/lib/spdlogrd.lib" "${ANY360_REFERENCE_SDK}/lib/fmtrd.lib")
+      target_compile_options(host_xmem_context_tests_${_t} PRIVATE -Wall -Wextra -Wno-unused-label -Wno-unused-variable
+                             -Wno-unused-but-set-variable -Wno-unused-parameter)
+      foreach(_dll rexruntimerd.dll TracyClientrd.dll)
+        add_custom_command(TARGET host_xmem_context_tests_${_t} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                           "${ANY360_REFERENCE_SDK}/bin/${_dll}" "$<TARGET_FILE_DIR:host_xmem_context_tests_${_t}>")
+      endforeach()
+      add_test(NAME host_xmem_context_tests_${_t} COMMAND host_xmem_context_tests_${_t})
+    endforeach()
     # D3DDevice_CreateTexture's native against the titles' own functions through the ABI (every module's recompiled
     # CreateTexture made into a model by tools/d3d_texture_models.py into the build folder, for the titles whose
     # generated code is on this machine), the handler's modes; --bench times them. Each module's binding
@@ -463,6 +544,35 @@ if(WIN32)
                            "${ANY360_REFERENCE_SDK}/bin/${_dll}" "$<TARGET_FILE_DIR:host_d3d_texture_tests>")
     endforeach()
     add_test(NAME host_d3d_texture_tests COMMAND host_d3d_texture_tests)
+    # D3D_LinkShaders' native against each title module's own function (models made by tools/d3d_link_shaders_models.py
+    # into the build folder, for the titles whose generated code is on this machine), a test a title; --bench times them.
+    set(_link_models_out "${CMAKE_CURRENT_BINARY_DIR}/d3d_link_shaders_models")
+    add_custom_command(OUTPUT "${_link_models_out}/d3d_link_shaders_models.h"
+      COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_link_shaders_models.py" "${_link_models_out}"
+      COMMAND ${CMAKE_COMMAND} -E touch "${_link_models_out}/d3d_link_shaders_models.h"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_link_shaders_models.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_link_shaders.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_texture_models.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_textures.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/ppc_model.py" ${_texture_inputs}
+      COMMENT "The titles' LinkShaders models (tools/d3d_link_shaders_models.py)" VERBATIM)
+    add_executable(host_d3d_link_shaders_tests tests/host_d3d_link_shaders_tests.cpp "${_link_models_out}/d3d_link_shaders_models.h")
+    target_include_directories(host_d3d_link_shaders_tests PRIVATE "${_link_models_out}")
+    target_link_libraries(host_d3d_link_shaders_tests PRIVATE any360_host_rexglue "${ANY360_REFERENCE_SDK}/lib/rexruntimerd.lib"
+                          "${ANY360_REFERENCE_SDK}/lib/spdlogrd.lib" "${ANY360_REFERENCE_SDK}/lib/fmtrd.lib")
+    target_compile_options(host_d3d_link_shaders_tests PRIVATE -Wall -Wextra -Wno-unused-label -Wno-unused-variable
+                           -Wno-unused-but-set-variable -Wno-unused-parameter)
+    foreach(_dll rexruntimerd.dll TracyClientrd.dll)
+        add_custom_command(TARGET host_d3d_link_shaders_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                           "${ANY360_REFERENCE_SDK}/bin/${_dll}" "$<TARGET_FILE_DIR:host_d3d_link_shaders_tests>")
+    endforeach()
+    foreach(_t burnoutparadise codbo crackdown fable2 farcry3 forza2 gta4 mirrorsedge nfsmw simpsons sonic06 splitsecond
+            svr2009 tdu)
+      add_test(NAME host_d3d_link_shaders_${_t}_tests COMMAND host_d3d_link_shaders_tests ${_t})
+      set_tests_properties(host_d3d_link_shaders_${_t}_tests PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    add_test(NAME host_d3d_link_shaders_bench COMMAND host_d3d_link_shaders_tests --bench 5120)
+    set_tests_properties(host_d3d_link_shaders_bench PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(host_d3d_ring_tests tests/host_d3d_ring_tests.cpp)
     target_link_libraries(host_d3d_ring_tests PRIVATE any360_host_rexglue "${ANY360_REFERENCE_SDK}/lib/rexruntimerd.lib"
                           "${ANY360_REFERENCE_SDK}/lib/spdlogrd.lib" "${ANY360_REFERENCE_SDK}/lib/fmtrd.lib")
@@ -477,12 +587,25 @@ if(WIN32)
     # Crackdown's recompiled functions (models made by tools/d3d_reference_models.py into the build folder) and the
     # bare call floor; its check (every byte and r3 on 256 calls a row) runs in the suite when the title's image and
     # generated code are on this machine. host_d3d_limit_bench_<title>: the same rows on another title's functions of
-    # the same names (titles/<title>/d3d_names.json) and its layout.
+    # the same names (titles/<title>/d3d_names.json) or of d3d_title_rows.json (what its port binds) and its layout.
     find_package(Python3 QUIET COMPONENTS Interpreter)
-    foreach(_d3d_ref_title crackdown fable2)
-      file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../../titles/${_d3d_ref_title}/pipeline.json" _d3d_ref_pipeline)
+    foreach(_d3d_ref_title crackdown fable2 sonic06 tdu simpsons gta4 forza2 burnoutparadise mirrorsedge codbo svr2009
+                           splitsecond farcry3 nfsmw)
+      set(_d3d_ref_config "${CMAKE_CURRENT_SOURCE_DIR}/../../../titles/${_d3d_ref_title}/pipeline.json")
+      if(NOT EXISTS "${_d3d_ref_config}")
+        set(_d3d_ref_config "${CMAKE_CURRENT_SOURCE_DIR}/../../../titles/${_d3d_ref_title}/progress.json")
+      endif()
+      file(READ "${_d3d_ref_config}" _d3d_ref_pipeline)
       string(JSON _d3d_ref_generated ERROR_VARIABLE _d3d_ref_no_generated GET "${_d3d_ref_pipeline}" generated)
       string(JSON _d3d_ref_image ERROR_VARIABLE _d3d_ref_no_image GET "${_d3d_ref_pipeline}" image)
+      string(JSON _d3d_ref_kind ERROR_VARIABLE _d3d_ref_no_kind TYPE "${_d3d_ref_pipeline}" generated)
+      if(NOT _d3d_ref_no_kind AND _d3d_ref_kind STREQUAL "ARRAY")
+        string(JSON _d3d_ref_generated GET "${_d3d_ref_pipeline}" generated 0)
+      endif()
+      if(_d3d_ref_no_image AND EXISTS "${_d3d_ref_generated}/../../out/image/default_image.bin")
+        set(_d3d_ref_image "${_d3d_ref_generated}/../../out/image/default_image.bin")
+        set(_d3d_ref_no_image FALSE)
+      endif()
       if(NOT WIN32 OR NOT Python3_Interpreter_FOUND OR _d3d_ref_no_generated OR NOT EXISTS "${_d3d_ref_generated}")
         continue()
       endif()
@@ -499,12 +622,22 @@ if(WIN32)
         set(_d3d_ref_layout ${_d3d_ref_titles}/${_d3d_ref_title}/d3d_layout.json)
       endif()
       add_custom_command(
-        OUTPUT ${_d3d_ref_out}/d3d_reference_models.h
+        OUTPUT ${_d3d_ref_out}/d3d_reference_models.h ${_d3d_ref_out}/d3d_call_models.h ${_d3d_ref_out}/d3d_packets_model.h
+               ${_d3d_ref_out}/d3d_role_models.h ${_d3d_ref_out}/d3d_role_rows.inc
         COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_reference_models.py ${_d3d_ref_title}
                 ${_d3d_ref_rows} ${_d3d_ref_out}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_reference_models.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/ppc_model.py
-                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_layout_header.py ${_d3d_ref_rows}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_draw_up.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_level_bytes.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_textures.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_texture_models.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/xaudio_bindings.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_layout_header.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_dirty.py ${_d3d_ref_rows}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d_title_rows.json
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d_call_rows.inc
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_layout_map.py
                 ${_d3d_ref_titles}/crackdown/d3d_names.json ${_d3d_ref_titles}/${_d3d_ref_title}/d3d_names.json
                 ${_d3d_ref_layout}
         VERBATIM)
@@ -516,6 +649,10 @@ if(WIN32)
                              -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-value -falign-functions=64)
       if(NOT _d3d_ref_no_image AND EXISTS "${_d3d_ref_image}")
         add_test(NAME ${_d3d_ref_target}_check COMMAND ${_d3d_ref_target} ${_d3d_ref_image} check)
+        # The rows with roles, given a wrong field of the layout: each must be seen (titles that run at least one).
+        if(_d3d_ref_title MATCHES "^(crackdown|tdu|simpsons|sonic06|forza2|gta4|burnoutparadise)$")
+          add_test(NAME ${_d3d_ref_target}_control COMMAND ${_d3d_ref_target} ${_d3d_ref_image} control)
+        endif()
         if(_d3d_ref_title STREQUAL "crackdown")
           add_test(NAME ${_d3d_ref_target}_check_high COMMAND ${_d3d_ref_target} ${_d3d_ref_image} check 1 A0010000)
         endif()
@@ -529,6 +666,13 @@ if(WIN32)
                                ANY360_D3D_CASES_H="${CMAKE_CURRENT_SOURCE_DIR}/include/any360/host/d3d_cases.h")
     target_compile_options(host_d3d_layout_tests PRIVATE -Wall -Wextra)
     add_test(NAME host_d3d_layout_tests COMMAND host_d3d_layout_tests)
+    # The self-test's own rules: cases refused on a layout that lacks a field they use, differences run again, the
+    # physical memory, the draws' inputs against the title's helpers, the character cases.
+    add_executable(host_d3d_selftest_tests tests/host_d3d_selftest_tests.cpp)
+    target_link_libraries(host_d3d_selftest_tests PRIVATE any360_host_rexglue "${ANY360_REFERENCE_SDK}/lib/rexruntimerd.lib"
+                          "${ANY360_REFERENCE_SDK}/lib/spdlogrd.lib" "${ANY360_REFERENCE_SDK}/lib/fmtrd.lib")
+    target_compile_options(host_d3d_selftest_tests PRIVATE -Wall -Wextra)
+    add_test(NAME host_d3d_selftest_tests COMMAND host_d3d_selftest_tests)
     # Guest DLL modules' imports (module_imports.h): a stand-in module library with the forwarders, and a stand-in
     # title exporting the table; every name lands on the executable's, and what a forwarded call costs.
     add_library(host_module_imports_module SHARED tests/host_module_imports_module.cpp src/module_forward.cpp)
@@ -565,7 +709,7 @@ if(WIN32)
     any360_bind_module_targets(host_module_natives_tests MODULES host_module_natives_module)
     add_dependencies(host_module_natives_tests host_module_natives_module)
     target_compile_definitions(host_module_natives_tests PRIVATE ANY360_TEST_MODULE="host_module_natives_module")
-    foreach(_mode native resolved original verify)
+    foreach(_mode native resolved original verify old_layout old_layout_module)
       add_test(NAME host_module_natives_${_mode} COMMAND host_module_natives_tests ${_mode}
                WORKING_DIRECTORY $<TARGET_FILE_DIR:host_module_natives_tests>)
     endforeach()
@@ -589,6 +733,46 @@ if(WIN32)
              COMMAND_EXPAND_LISTS)
     set_tests_properties(host_module_natives_unknown_name PROPERTIES
                          PASS_REGULAR_EXPRESSION "no member named 'NoSuchNative' in namespace 'any360::host::rexglue::xdk'")
+    # A title's d3d_layout.h given to SetD3dLayout: an old one builds, and the compiler names the command that makes it
+    # again; one tools/d3d_layout_header.py writes now builds without a warning.
+    set(_layout_header "${CMAKE_CURRENT_BINARY_DIR}/d3d_layout_new.h")
+    set(_layout_compile ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+        "-I$<JOIN:$<TARGET_PROPERTY:host_module_natives_module,INCLUDE_DIRECTORIES>,$<SEMICOLON>-I>"
+        "-D$<JOIN:$<TARGET_PROPERTY:any360_sys_ppc,INTERFACE_COMPILE_DEFINITIONS>,$<SEMICOLON>-D>")
+    set(_layout_old "-DANY360_TEST_LAYOUT_HEADER=\"d3d_layout_old.h\"" -DANY360_TEST_LAYOUT=title_d3d::kLayout)
+    set(_layout_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_d3d_layout_header.cpp")
+    add_test(NAME host_d3d_layout_header_old_builds COMMAND ${_layout_compile} ${_layout_old} "${_layout_source}"
+             COMMAND_EXPAND_LISTS)
+    add_test(NAME host_d3d_layout_header_old_warns COMMAND ${_layout_compile} ${_layout_old} "${_layout_source}"
+             COMMAND_EXPAND_LISTS)
+    set_tests_properties(host_d3d_layout_header_old_warns PROPERTIES
+                         PASS_REGULAR_EXPRESSION "warning: [^\n]*tools/d3d_layout_header.py <title> --out")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME host_d3d_layout_header_write
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_layout_header.py" gta4
+                     --out "${_layout_header}")
+    set_tests_properties(host_d3d_layout_header_write PROPERTIES FIXTURES_SETUP d3d_layout_header)
+    add_test(NAME host_d3d_layout_header_new_silent
+             COMMAND ${_layout_compile} -Werror=deprecated-declarations
+                     "-DANY360_TEST_LAYOUT_HEADER=\"${_layout_header}\"" -DANY360_TEST_LAYOUT=gta4_d3d::kLayout
+                     "${_layout_source}"
+             COMMAND_EXPAND_LISTS)
+    set_tests_properties(host_d3d_layout_header_new_silent PROPERTIES FIXTURES_REQUIRED d3d_layout_header)
+    # The command that makes each title's header by hand, and the header compiled alone.
+    file(GLOB _layouts CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../titles/*/d3d_layout.json")
+    foreach(_layout ${_layouts})
+      get_filename_component(_t "${_layout}" DIRECTORY)
+      get_filename_component(_t "${_t}" NAME)
+      set(_layout_header "${CMAKE_CURRENT_BINARY_DIR}/d3d_layout_${_t}.h")
+      add_test(NAME host_d3d_layout_header_${_t}_write
+               COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/d3d_layout_header.py" ${_t}
+                       --out "${_layout_header}")
+      add_test(NAME host_d3d_layout_header_${_t}_compiles
+               COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -x c++ -Wall -Wextra -Werror
+                       -Wno-pragma-once-outside-header "-I${CMAKE_CURRENT_SOURCE_DIR}/../../xdk/include" "${_layout_header}")
+      set_tests_properties(host_d3d_layout_header_${_t}_write PROPERTIES FIXTURES_SETUP d3d_layout_header_${_t})
+      set_tests_properties(host_d3d_layout_header_${_t}_compiles PROPERTIES FIXTURES_REQUIRED d3d_layout_header_${_t})
+    endforeach()
     # The titles' guest DLL modules: every binding the MODULE form of the functions above writes for them, compiled as
     # in the module, for those whose generated code is on this machine.
     foreach(_t burnoutparadise splitsecond)
@@ -610,6 +794,14 @@ if(WIN32)
           any360_bind_d3d_textures(${_lib} "${_g}" MODULE)
           any360_bind_xapi_fibers(${_lib} "${_g}" MODULE)
           any360_bind_d3d_gpu_wait(${_lib} "${_g}" MODULE)
+          file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../../titles/${_t}/d3d_layout.json" _module_layout)
+          string(JSON _folder ERROR_VARIABLE _no_folder GET "${_module_layout}" folder)
+          if(_folder STREQUAL _m)
+            any360_d3d_layout(${_lib} ${_t} "${_g}")
+            target_sources(${_lib} PRIVATE tests/host_d3d_layout_header.cpp)
+            target_compile_definitions(${_lib} PRIVATE "ANY360_TEST_LAYOUT_HEADER=\"d3d_layout.h\""
+                                       ANY360_TEST_LAYOUT=${_t}_d3d::kLayout)
+          endif()
         endif()
       endforeach()
     endforeach()

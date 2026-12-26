@@ -2,11 +2,14 @@
 class functions of both mask shapes, a strtol core with its locale word and saved registers, entries resolved
 through chains of moves to the core, the entries refused, the bindings written, --except, and the signatures file."""
 
+import contextlib
+import io
 import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import xdk_crt  # noqa: E402
@@ -77,6 +80,41 @@ class XdkCrtTests(unittest.TestCase):
         self.assertEqual(found[ISSPACE], ('ctype', {'locale': 0x82BA43E8, 'mask': 8}))
         self.assertNotIn(NOT_CTYPE, found)
 
+    def test_helper_after_function(self):
+        helper = '\n'.join(['DEFINE_REX_FUNC(__savevmx_98) {', '\tREX_FUNC_PROLOGUE();', '\t// li r11,-480',
+                            '\tctx.r11.s64 = -480;', '\t// stvx128 v98,r11,r12', '}', ''])
+        (self.dir / 'title_recomp.0.cpp').write_text(function(ISDIGIT, ISDIGIT_ASM) + helper +
+                                                     function(ISSPACE, ISSPACE_ASM))
+        bodies = {a: [i for i, _ in b] for a, b in xdk_crt.functions(str(self.dir))}
+        self.assertEqual(sorted(bodies), [ISDIGIT, ISSPACE])
+        self.assertEqual(bodies[ISDIGIT], ISDIGIT_ASM)
+        found = self.found()
+        self.assertEqual(found[ISDIGIT], ('ctype', {'locale': 0x82BA43E8, 'mask': 4}))
+
+    def test_known_missing(self):
+        database = [{'name': 'isdigit', 'any360': 'native', 'note': 'bound by tools/xdk_crt.py',
+                     'titles': {'one': '0x%08X' % ISDIGIT, 'two': '0x82000000'}},
+                    {'name': 'atoi', 'any360': 'native', 'note': 'bound by tools/xdk_crt.py',
+                     'titles': {'one': '0x82F00100', 'two': '0x82F00200'}},
+                    {'name': 'sqrt', 'any360': 'native', 'note': 'bound by hand', 'titles': {'one': '0x82F00300'}}]
+        found = [(ISDIGIT, 'ctype', {})]
+        seen = {ISDIGIT, 0x82F00100, 0x82F00200, 0x82F00300}
+        self.assertEqual(xdk_crt.known_missing(found, seen, database), [(0x82F00100, 'atoi')])
+        self.assertEqual(xdk_crt.known_missing(found, {ISDIGIT}, database), [])
+        self.assertEqual(xdk_crt.known_missing([], seen, database), [])
+
+    def test_lost_since_last_run(self):
+        out = self.dir / 'out' / 'crt.cpp'
+        source = self.dir / 'title_recomp.0.cpp'
+        for text, lost in ((function(ISDIGIT, ISDIGIT_ASM) + function(ISSPACE, ISSPACE_ASM), False),
+                           (function(ISDIGIT, ISDIGIT_ASM), True)):
+            source.write_text(text)
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(xdk_crt.main(['--generated', str(self.dir), '--out', str(out)]), 0)
+            self.assertEqual('LOST' in error.getvalue(), lost)
+            self.assertEqual('0x%08X' % ISSPACE in error.getvalue(), lost)
+
     def test_core(self):
         self.write(self.family())
         kind, build = self.found()[CORE]
@@ -121,6 +159,12 @@ class XdkCrtTests(unittest.TestCase):
         for source in ('splitsecond 0x980CD338', 'splitsecond 0x888BFB10'):
             self.assertEqual((sig[source]['kind'], sig[source]['length'], sig[source]['registers']),
                              ('strtol', 187, [3, 4, 5, 6]))
+
+    def test_svr2009_core_signature(self):
+        # Crackdown's core in another order of instructions, the locale loaded through its lis: the same arguments.
+        sig = {s['from']: s for s in xdk_crt.load_signatures()['functions']}
+        svr, crackdown = sig['svr2009 0x825801A8'], sig['crackdown 0x82ABB320']
+        self.assertEqual((svr['kind'], svr['length'], svr['registers']), ('strtol', 188, crackdown['registers']))
 
     def test_core_without_locale(self):
         asm = [('mr r10,r3', None) if i[0] == 'lwz r10,17608(r10)' else i for i in CORE_ASM]
@@ -179,6 +223,42 @@ class XdkCrtTests(unittest.TestCase):
         self.assertEqual(binds['module'], [line for line in binds['exe'] if line != wait])
         self.assertEqual(len(binds['module']), 1)
 
+    def test_left_to_the_title(self):
+        # What the title's own sources bind is left out with one line each; --except leaves out without a line.
+        self.write([(ISDIGIT, ISDIGIT_ASM), (ISSPACE, ISSPACE_ASM)])
+        out = self.dir / 'out.cpp'
+        line = 'xdk_crt: ctype 0x%08X left to the title: its own sources bind it' % ISDIGIT
+        with mock.patch.object(xdk_crt, 'load_signatures', signatures):
+            for extra, logged in ((forms.own_sources(self, 'REX_FUNC(sub_%08X) {\n}\n' % ISDIGIT), 1),
+                                  (['--except', '%08X' % ISDIGIT], 0)):
+                code, lines = forms.printed(xdk_crt.main, ['--generated', str(self.dir), '--out', str(out)] + extra)
+                self.assertEqual(code, 0)
+                self.assertNotIn('(%08X' % ISDIGIT, out.read_text())
+                self.assertIn('(%08X' % ISSPACE, out.read_text())
+                self.assertEqual(lines.count(line), logged)
+
+    def test_missing_bound_by_the_title(self):
+        # A function of db/xdk.json no known build matches is NOT BOUND, unless the title's own sources bind it.
+        self.write([(ISDIGIT, ISDIGIT_ASM), (NOT_CTYPE, NOT_CTYPE_ASM)])
+        database = self.dir / 'xdk.json'
+        database.write_text(json.dumps([
+            {'name': 'isdigit', 'any360': 'native', 'note': 'bound by tools/xdk_crt.py', 'titles': {'one': '0x%08X' % ISDIGIT}},
+            {'name': 'floor', 'any360': 'native', 'note': 'bound by tools/xdk_crt.py', 'titles': {'one': '0x%08X' % NOT_CTYPE}}]))
+        left = 'xdk_crt: floor 0x%08X left to the title: its own sources bind it' % NOT_CTYPE
+        with mock.patch.object(xdk_crt, 'load_signatures', signatures), mock.patch.object(xdk_crt, 'DATABASE', database):
+            for name, extra, logged, reported in (
+                    ('nobody', [], 0, True),
+                    ('another address', forms.own_sources(self, 'ANY360_XDK_BIND(%08X, CrtFloorNative)\n' % OTHER), 0, True),
+                    ('the title', forms.own_sources(self, 'ANY360_XDK_BIND(%08X, CrtFloorNative)\n' % NOT_CTYPE), 1, False),
+                    ('--except', ['--except', '%08X' % NOT_CTYPE], 0, False)):
+                with self.subTest(name):
+                    errors = io.StringIO()
+                    with contextlib.redirect_stderr(errors):
+                        code, lines = forms.printed(xdk_crt.main, ['--generated', str(self.dir)] + extra)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(lines.count(left), logged)
+                    self.assertEqual('NOT BOUND' in errors.getvalue(), reported)
+
     def test_plain_kinds_bound_by_handler(self):
         body = ['addi r9,r3,-1', 'lbzu r6,1(r4)', 'ori r6,r6,32', 'stbu r6,1(r9)', 'b 0x82000904', 'blr']
         sig = {'functions': [{'kind': kind, 'sha256': xdk_crt.digest(xdk_crt.normalize(0x82000900 + 0x100 * i,
@@ -212,11 +292,12 @@ class XdkCrtTests(unittest.TestCase):
         (gen / 'title_recomp.0.cpp').write_text('ANY360_XDK_BIND(82000E00, Nothing)\n')
         src = self.dir / 'src'
         src.mkdir()
-        (src / 'natives.cpp').write_text('ANY360_XDK_BIND(82000A00, D3dGpuWaitStep)\nTITLE_BIND(0x82000B00, Poll)\n')
+        (src / 'natives.cpp').write_text('ANY360_XDK_BIND(82000A00, D3dGpuWaitStep)\nTITLE_BIND(0x82000B00, Poll)\n'
+                                         'TITLE_BIND_D3D(82000F00, TextureOrOriginal)\n')
         (src / 'hooks.cpp').write_text('REX_HOOK_RAW(sub_82000C00)\nextern "C" void sub_82000D00(PPCContext& ctx, uint8_t* base) {}\n')
         (self.dir / 'list.txt').write_text('src/natives.cpp\nsrc/hooks.cpp\ngenerated/title_recomp.0.cpp\nsrc/missing.cpp\n')
         self.assertEqual(xdk_crt.bound_in(self.dir / 'list.txt', self.dir, gen),
-                         {0x82000A00, 0x82000B00, 0x82000C00, 0x82000D00})
+                         {0x82000A00, 0x82000B00, 0x82000C00, 0x82000D00, 0x82000F00})
 
     def bound_by(self, source):
         (self.dir / 'own.cpp').write_text(source)

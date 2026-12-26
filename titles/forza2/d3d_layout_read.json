@@ -1,0 +1,22 @@
+{
+ "_comment": "Fields of Forza Motorsport 2's D3D device read by hand in its runtime's code (tools/d3d_layout_map.py takes them over the pairings with the reference's): field -> value, the functions that read it, how.",
+ "fields": {
+  "int_constants[0]": {
+   "value": 10016,
+   "functions": [
+    "sub_8236DC28"
+   ],
+   "evidence": "SetVertexShaderConstantI: addi r11,r4,2504, times 4, as Crackdown's"
+  },
+  "int_constants[1]": {
+   "value": 10080,
+   "functions": [
+    "sub_8236DC80"
+   ],
+   "evidence": "SetPixelShaderConstantI: addi r11,r4,2520, times 4, as Crackdown's"
+  },
+  "tile_rects": {"value": 12472, "functions": ["sub_8236E780", "sub_82381E90"], "evidence": "both walk the tiles with a pointer to the device + 12476, 16 bytes a tile, and read the rect's four words at -4, 0, 4 and 8 of it"},
+  "segment_tag_mask": {"value": 0, "functions": ["sub_82372920"], "evidence": "SegmentSubmit stores the dwords (r6) into the ring submit's frame as they are (stw r28,80(r1)), no tag bits (as Crackdown's)"},
+  "top_round_mask": {"value": 4095, "functions": ["sub_82372ED0"], "evidence": "SegmentClose's addi 4095 / rlwinm 0,0,19 on segment_top (14540) when the capture interface is set (as Crackdown's)"}
+ }
+}
